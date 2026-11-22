@@ -1,0 +1,8 @@
+PyQt6>=6.6
+aiortc>=1.9
+av>=12
+aiohttp>=3.9
+mss>=9.0
+numpy>=1.26
+dxcam>=0.3.0; sys_platform == "win32"
+opencv-python-headless>=4.8; sys_platform == "win32"

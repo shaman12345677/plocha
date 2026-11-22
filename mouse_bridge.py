@@ -1,0 +1,55 @@
+import socket
+import sys
+
+from pynput import mouse
+
+# Mac posílá na Windows (Admin-PC), Windows posílá na tenhle MacBook.
+TARGET_IP = "10.0.2.12" if sys.platform == "darwin" else "10.0.2.24"
+TARGET_PORT = 50005
+
+# Získání rozlišení hlavní obrazovky (příklad pro Full HD / 4K, lze upravit)
+# Pro přesnou detekci okraje si definujeme šířku a výšku primárního monitoru
+SCREEN_WIDTH = 3440   # Např. pro váš ultrawide AOC monitor
+SCREEN_HEIGHT = 1440
+
+def send_edge_crossing_signal(direction):
+    """Odešle síťový signál o tom, že kurzor opustil obrazovku"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    message = f"EDGE_CROSS:{direction}".encode('utf-8')
+    try:
+        sock.sendto(message, (TARGET_IP, TARGET_PORT))
+        print(f"[{direction}] Kurzor opustil obrazovku, odeslán signál na {TARGET_IP}")
+    except Exception as e:
+        print(f"Chyba při odesílání síťového paketu: {e}")
+    finally:
+        sock.close()
+
+def on_move(x, y):
+    """Sleduje pohyb myši a detekuje náraz do okraje obrazovky"""
+    # Detekce pravého okraje
+    if x >= SCREEN_WIDTH - 5:
+        send_edge_crossing_signal("RIGHT")
+    # Detekce levého okraje
+    elif x <= 5:
+        send_edge_crossing_signal("LEFT")
+    # Detekce horního okraje
+    elif y <= 5:
+        send_edge_crossing_signal("TOP")
+    # Detekce dolního okraje
+    elif y >= SCREEN_HEIGHT - 5:
+        send_edge_crossing_signal("BOTTOM")
+
+def start_mouse_listener():
+    print("Spouštím sledování myši (Virtual KVM Bridge)...")
+    print("Pohybujte myší k okrajům obrazovky. Ukončete pomocí Ctrl+C.")
+    
+    # Spuštění posluchače myši na pozadí
+    with mouse.Listener(on_move=on_move) as listener:
+        listener.join()
+
+if __name__ == "__main__":
+    # Před spuštěním je nutné nainstalovat knihovnu: pip install pynput
+    try:
+        start_mouse_listener()
+    except KeyboardInterrupt:
+        print("\nSledování myši ukončeno.")

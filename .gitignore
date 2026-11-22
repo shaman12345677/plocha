@@ -1,0 +1,17 @@
+.venv/
+.venv.nosync/
+.venv-win/
+venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+*.log
+.env
+.env.*
+*.pem
+*.key
+credentials.json
+.qt/
+*.egg-info/
+dist/
+build/
