@@ -222,18 +222,54 @@ def _elevated_win(exe: str, args: str | list[str], *, wait: bool = True) -> None
 
 
 def _elevated_mac(shell_cmd: str) -> None:
-    """Admin přes osascript."""
-    # Escapování pro AppleScript string v double quotes.
-    escaped = (
-        shell_cmd.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\n", " ")
+    """Admin přes osascript.
+
+    Dlouhé / víceřádkové skripty píšeme do temp .sh — skládání přes
+    ``;`` + AppleScript quoting rozbíjí ``|| true`` a úvodní newline.
+    """
+    import shlex
+
+    text = str(shell_cmd or "").strip()
+    if not text:
+        return
+    # Jednoduchý one-liner bez metaznaků může jít přímo.
+    simple = (
+        "\n" not in text
+        and "||" not in text
+        and ";" not in text
+        and "#" not in text
     )
-    script = f'do shell script "{escaped}" with administrator privileges'
-    result = _run(["osascript", "-e", script], timeout=600)
-    if result.returncode != 0:
-        err = (result.stderr or result.stdout or "").strip()
-        raise RuntimeError(err or "Admin oprávnění zamítnuto.")
+    if simple:
+        escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+        script = f'do shell script "{escaped}" with administrator privileges'
+        result = _run(["osascript", "-e", script], timeout=600)
+        if result.returncode != 0:
+            err = (result.stderr or result.stdout or "").strip()
+            raise RuntimeError(err or "Admin oprávnění zamítnuto.")
+        return
+
+    tmp = cache_dir() / f"elevated-{os.getpid()}.sh"
+    try:
+        tmp.write_text("#!/bin/bash\nset -e\n" + text + "\n", encoding="utf-8")
+        tmp.chmod(0o755)
+        quoted = shlex.quote(str(tmp))
+        script = f'do shell script "/bin/bash {quoted}" with administrator privileges'
+        result = _run(["osascript", "-e", script], timeout=600)
+        if result.returncode != 0:
+            err = (result.stderr or result.stdout or "").strip()
+            raise RuntimeError(err or "Admin oprávnění zamítnuto.")
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except TypeError:
+            # py<3.8
+            try:
+                if tmp.is_file():
+                    tmp.unlink()
+            except OSError:
+                pass
+        except OSError:
+            pass
 
 
 def _wait_for_binary(timeout: float = 90.0) -> Path:
@@ -436,7 +472,6 @@ def _install_mac_launch_items() -> None:
         pass
 
     script = f"""
-set -e
 cp "{daemon_tmp}" "{daemon_path}"
 cp "{agent_tmp}" "{agent_path}"
 chown root:wheel "{daemon_path}" "{agent_path}"
@@ -446,13 +481,12 @@ launchctl unload -w "{daemon_path}" 2>/dev/null || true
 launchctl bootstrap system "{daemon_path}" 2>/dev/null || launchctl load -w "{daemon_path}"
 launchctl enable system/com.carriez.RustDesk_service 2>/dev/null || true
 launchctl kickstart -k system/com.carriez.RustDesk_service 2>/dev/null || true
-# Agent: system-wide v /Library/LaunchAgents — načti pro přihlášeného uživatele.
 launchctl bootout gui/{uid} "{agent_path}" 2>/dev/null || true
 launchctl bootstrap gui/{uid} "{agent_path}" 2>/dev/null || launchctl asuser {uid} launchctl load -w "{agent_path}"
 launchctl enable gui/{uid}/com.carriez.RustDesk_server 2>/dev/null || true
 launchctl kickstart -k gui/{uid}/com.carriez.RustDesk_server 2>/dev/null || true
 """
-    _elevated_mac(script.replace("\n", "; "))
+    _elevated_mac(script)
 
     # Login item jako pojistka (bez admin).
     _run(
