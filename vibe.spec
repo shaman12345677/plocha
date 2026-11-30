@@ -51,7 +51,16 @@ hiddenimports = [
     "update_check",
 ]
 
-for pkg in ("PyQt6", "aiortc", "av", "aiohttp", "cv2", "dxcam"):
+# PyQt6 collect_all na macOS rozbíjí Qt*.framework symlinky (FileExistsError).
+# Win: collect_all včetně PyQt6/cv2/dxcam. Mac: PyQt6 necháme na hookách z importů.
+if _sys.platform == "win32":
+    _collect_pkgs = ["PyQt6", "aiortc", "av", "aiohttp", "cv2", "dxcam"]
+elif _sys.platform == "darwin":
+    _collect_pkgs = ["aiortc", "av", "aiohttp"]
+else:
+    _collect_pkgs = ["PyQt6", "aiortc", "av", "aiohttp"]
+
+for pkg in _collect_pkgs:
     try:
         d, b, h = collect_all(pkg)
         datas += d

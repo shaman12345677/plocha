@@ -25,7 +25,14 @@ API_KEY="${APPLE_API_KEY:-$PODPIS_DIR/AuthKey_248C9LR3S4.p8}"
 API_KEY_ID="${APPLE_API_KEY_ID:-248C9LR3S4}"
 API_ISSUER="${APPLE_API_ISSUER_ID:-64ad6492-e2fe-4973-9b41-79217eaaa6c5}"
 TEAM_ID="${APPLE_TEAM_ID:-5VL45NGMHA}"
-SIGN_ID="${APPLE_SIGN_IDENTITY:-Developer ID Application: s TOMÁŠ SAMEK (5VL45NGMHA)}"
+# Preferuj hash (bez UTF-8 jména TOMÁŠ — v shellu se snadno rozbije encoding).
+SIGN_ID="${APPLE_SIGN_IDENTITY:-}"
+if [[ -z "$SIGN_ID" ]]; then
+  SIGN_ID="$(
+    security find-identity -v -p codesigning 2>/dev/null \
+      | awk '/Developer ID Application/ {print $2; exit}'
+  )"
+fi
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "build_mac.sh jen na macOS." >&2
@@ -40,8 +47,9 @@ if [[ ! -f "$ENTITLEMENTS" ]]; then
   echo "Chybí entitlements: $ENTITLEMENTS" >&2
   exit 1
 fi
-if ! security find-identity -v -p codesigning | grep -Fq "$SIGN_ID"; then
-  echo "V Keychain není certifikát: $SIGN_ID" >&2
+if [[ -z "$SIGN_ID" ]]; then
+  echo "V Keychain není Developer ID Application certifikát." >&2
+  security find-identity -v -p codesigning >&2 || true
   exit 1
 fi
 
@@ -146,24 +154,24 @@ sign_one() {
     "$path"
 }
 
-echo "==> Codesign (uvnitř → ven)"
-# .so / .dylib / framework binaries
-while IFS= read -r -d '' f; do
-  sign_one "$f" || true
-done < <(find "$APP" \( -name '*.so' -o -name '*.dylib' -o -name '*.framework' \) -print0)
-
-# nested executables (bez samotného .app)
-while IFS= read -r -d '' f; do
-  if [[ -f "$f" && -x "$f" ]]; then
-    file "$f" 2>/dev/null | grep -q 'Mach-O' || continue
-    sign_one "$f" || true
+echo "==> Codesign (uvnitř → ven) · identity $SIGN_ID"
+# Všechny Mach-O od nejhlubších cest (Python.framework Versions/3.14/Python, Qt, .so…).
+# macOS bash 3.2: bez mapfile.
+_MACH_LIST="$OUT/macho-list.txt"
+: > "$_MACH_LIST"
+find "$APP" -type f -print0 | while IFS= read -r -d '' f; do
+  if file -b "$f" 2>/dev/null | grep -q 'Mach-O'; then
+    depth=$(awk -v p="$f" 'BEGIN{print gsub(/\//,"/",p)}')
+    printf '%05d\t%s\n' "$depth" "$f" >> "$_MACH_LIST"
   fi
-done < <(find "$APP/Contents" -type f -perm +111 -print0)
-
-# hlavní binárka + bundle
-if [[ -f "$APP/Contents/MacOS/Monitor" ]]; then
-  sign_one "$APP/Contents/MacOS/Monitor"
-fi
+done
+# Hlubší dřív
+sort -rn "$_MACH_LIST" | while IFS=$'\t' read -r _depth f; do
+  [[ -n "$f" ]] || continue
+  echo "  sign ${f#"$APP"/}"
+  sign_one "$f"
+done
+# Bundle nakonec
 sign_one "$APP"
 
 echo "==> Ověření podpisu"
