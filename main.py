@@ -242,7 +242,7 @@ from PyQt6.QtWidgets import (
 )
 
 APP_NAME = "Monitor"
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.0.6"
 
 STREAM_SIZE = QSize(720, 405)
 STREAM_EDGE = 6
@@ -3562,8 +3562,20 @@ class VibeWindow(QWidget):
             )
 
     def quit_app(self):
+        """Skutečný exit — ne jen hide do tray (QuitOnLastWindowClosed=False)."""
         self._force_quit = True
-        self.close()
+        try:
+            if self._tray is not None:
+                self._tray.hide()
+        except Exception:
+            pass
+        try:
+            self.close()
+        except Exception:
+            pass
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def open_settings(self):
         if self._settings_window is None:
@@ -3938,6 +3950,8 @@ class VibeWindow(QWidget):
         self._sync_bridge.update_status.emit("Restartuji…")
         # Krátká prodleva, ať stihne ShellExecute otevřít .bat.
         QTimer.singleShot(700, self.quit_app)
+        # Když Qt/vlákna visí, tvrdé ukončení — jinak updater nemůže přepsat exe.
+        QTimer.singleShot(4500, lambda: os._exit(0))
 
     def _on_rd_prepare_status(self, text: str):
         if self._settings_window is not None:
@@ -4573,16 +4587,46 @@ def _enable_windows_glass(widget, *, no_activate: bool = False):
         return
 
 
+def _windows_single_instance() -> object | None:
+    """Jeden Monitor.exe — další starty ihned skončí (mutex)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        # Pojmenovaný mutex v session (ne Global\\ — bez admin).
+        handle = kernel32.CreateMutexW(None, False, "Local\\cz.samek.monitor.single")
+        ERROR_ALREADY_EXISTS = 183
+        if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+            try:
+                kernel32.CloseHandle(handle)
+            except Exception:
+                pass
+            return False
+        return handle
+    except Exception:
+        return None
+
+
 def main():
     _prepare_windows_plugins()
     _unhide_qt_plugins()
+    # Single-instance před QApplication — jinak se nabalí tray/procesy.
+    mutex = _windows_single_instance()
+    if mutex is False:
+        print(f"{APP_NAME} už běží.")
+        raise SystemExit(0)
+
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setOrganizationName(APP_NAME)
     app.setWindowIcon(_app_icon())
     if sys.platform == "win32":
-        # Zavření okna ≠ exit — app žije v tray.
+        # Zavření okna ≠ exit — app žije v tray (Ukončit = quit_app).
         app.setQuitOnLastWindowClosed(False)
+        # Drž mutex živý po dobu procesu.
+        app._monitor_mutex = mutex  # type: ignore[attr-defined]
     if sys.platform == "darwin":
         app.setFont(QFont(".AppleSystemUIFont", 13))
     elif sys.platform == "win32":

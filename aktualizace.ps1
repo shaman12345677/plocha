@@ -32,7 +32,14 @@ if (-not (Test-Path -LiteralPath $Cil)) {
 Start-Sleep -Seconds 3
 
 $procName = [System.IO.Path]::GetFileNameWithoutExtension($Exe)
-Log "Stopping processes: $procName"
+Log "Stopping processes: $procName (vcetne stromu)"
+# taskkill /T — i zasekle child procesy / vice instanci
+try {
+    $tk = Start-Process -FilePath "taskkill.exe" -ArgumentList "/F","/IM","$Exe","/T" -Wait -PassThru -WindowStyle Hidden -ErrorAction SilentlyContinue
+    Log "taskkill exit=$($tk.ExitCode)"
+} catch {
+    Log "taskkill warn: $_"
+}
 Get-Process -Name $procName -ErrorAction SilentlyContinue | ForEach-Object {
     try {
         Stop-Process -Id $_.Id -Force -ErrorAction Stop
@@ -42,15 +49,20 @@ Get-Process -Name $procName -ErrorAction SilentlyContinue | ForEach-Object {
     }
 }
 
-# Pockej az se uvolni DLL (az 15 s).
-for ($i = 0; $i -lt 30; $i++) {
+# Pockej az se uvolni DLL (az 20 s).
+for ($i = 0; $i -lt 40; $i++) {
     $still = Get-Process -Name $procName -ErrorAction SilentlyContinue
     if (-not $still) { break }
     Start-Sleep -Milliseconds 500
 }
 Start-Sleep -Seconds 1
 if (Get-Process -Name $procName -ErrorAction SilentlyContinue) {
-    Log "WARNING: $procName stale bezi — copy muze selhat"
+    Log "WARNING: $procName stale bezi — zkousim taskkill znovu"
+    Start-Process -FilePath "taskkill.exe" -ArgumentList "/F","/IM","$Exe","/T" -Wait -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
+    Start-Sleep -Seconds 2
+}
+if (Get-Process -Name $procName -ErrorAction SilentlyContinue) {
+    Log "ERROR: $procName nejde ukoncit — copy pravdepodobne selze"
 }
 
 $exclude = @(
