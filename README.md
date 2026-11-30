@@ -23,7 +23,7 @@ Dřívější WebRTC stream (aiortc) zůstává jako fallback, když zařízení
 
 ## Rychlý start (macOS)
 
-1. Release zip `Monitor-*-macos-arm64.zip` (podepsaný + notarizovaný), nebo vývoj: `./spustit.command`
+1. Release `Monitor-*-macos-arm64.dmg` (podepsaný + notarizovaný) → přetáhni `Monitor.app` do Applications, nebo vývoj: `./spustit.command`
 2. Nastavení → společné heslo → **Připravit tento PC**
 3. Jednou povol RustDesk: **Zpřístupnění** + **Nahrávání obrazovky**
 4. Po přípravě má RD běžet na pozadí (služba / Login Items); bez toho se k Macu nepřipojíš, když RD není ručně otevřený
@@ -38,7 +38,7 @@ Podepisování bere credentials z `/Users/samekt/Documents/programovani/Podpis` 
 ./build_mac.sh
 ```
 
-Vznikne `Monitor.app` (v `/tmp/...`) + `dist-mac/Monitor-*-macos-arm64.zip` připravený na GitHub Release.  
+Vznikne `Monitor.app` (v `/tmp/...`) + `dist-mac/Monitor-*-macos-arm64.dmg` připravený na GitHub Release.  
 Volitelně zkopíruj [`.env.build.example`](.env.build.example) → `.env.build`. Entitlements: [`packaging/entitlements.mac.plist`](packaging/entitlements.mac.plist).
 
 ## Nastavení

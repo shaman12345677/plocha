@@ -136,6 +136,10 @@ def platform_asset_hints() -> list[str]:
     if sys.platform == "darwin":
         arch = mac_arch_tag()
         return [
+            f"macos-{arch}.dmg",
+            f"macos_{arch}.dmg",
+            f"darwin-{arch}.dmg",
+            "macos.dmg",
             f"macos-{arch}.zip",
             f"macos_{arch}.zip",
             f"darwin-{arch}.zip",
@@ -175,7 +179,9 @@ def _download(url: str, dest: Path, token: str = "", on_status: StatusCb | None 
 
 def _score_asset(name: str) -> int:
     low = name.lower()
-    if not low.endswith(".zip"):
+    if not (low.endswith(".zip") or low.endswith(".dmg")):
+        return -1
+    if sys.platform == "win32" and low.endswith(".dmg"):
         return -1
     hints = platform_asset_hints()
     score = 0
@@ -197,7 +203,9 @@ def _score_asset(name: str) -> int:
             score += 20
         if arch == "x64" and ("x64" in low or "x86_64" in low):
             score += 20
-        # Preferovat app/build zip před čistým source, když oba existují.
+        # Preferovat DMG / app build před source zipem.
+        if low.endswith(".dmg"):
+            score += 30
         if ".app" in low or "appbundle" in low or "frozen" in low:
             score += 15
     if "monitor" in low:

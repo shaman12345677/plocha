@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build Monitor.app → Developer ID podpis → notarytool → staple → zip.
+# Build Monitor.app → Developer ID podpis → notarytool → staple → DMG.
 # Credentials: Podpis/ (nebo .env.build). Výstup mimo Documents (/tmp), kvůli
 # com.apple.provenance (resource fork / Finder detritus).
 set -euo pipefail
@@ -66,7 +66,7 @@ case "$ARCH" in
   arm64|aarch64) ARCH_TAG="arm64" ;;
   *) ARCH_TAG="x64" ;;
 esac
-ZIP_NAME="Monitor-${VERSION}-macos-${ARCH_TAG}.zip"
+DMG_NAME="Monitor-${VERSION}-macos-${ARCH_TAG}.dmg"
 
 echo "==> Monitor $VERSION · $ARCH_TAG"
 echo "    sign: $SIGN_ID"
@@ -197,26 +197,55 @@ xcrun stapler staple "$APP"
 xcrun stapler validate "$APP"
 spctl --assess --type execute --verbose=4 "$APP" 2>&1 | cat
 
-FINAL_ZIP="$OUT/$ZIP_NAME"
-echo "==> Release zip: $FINAL_ZIP"
-rm -f "$FINAL_ZIP"
-(
-  cd "$STAGE"
-  zip -ry "$FINAL_ZIP" . -x '*.DS_Store'
-)
+echo "==> DMG (Monitor.app + Applications)"
+DMG_ROOT="$OUT/dmg-root"
+DMG_PATH="$OUT/$DMG_NAME"
+rm -rf "$DMG_ROOT" "$DMG_PATH"
+mkdir -p "$DMG_ROOT"
+# Čistá kopie stapled app (bez aktualizace.sh ve volume — jen app + Applications)
+cp -R "$APP" "$DMG_ROOT/Monitor.app"
+ln -s /Applications "$DMG_ROOT/Applications"
 
-# Kopie do projektu (volitelně) — jen zip, ne .app (Documents provenance)
-DEST_ZIP="$ROOT/dist-mac/$ZIP_NAME"
+# RW → komprese UDZO (spolehlivější než rovnou UDZO u velkých app)
+RW_DMG="$OUT/pack-rw.dmg"
+rm -f "$RW_DMG"
+hdiutil create \
+  -volname "Monitor" \
+  -srcfolder "$DMG_ROOT" \
+  -ov \
+  -format UDRW \
+  -fs HFS+ \
+  "$RW_DMG"
+hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -o "$DMG_PATH"
+rm -f "$RW_DMG"
+
+echo "==> Codesign DMG"
+codesign --force --sign "$SIGN_ID" --timestamp "$DMG_PATH"
+codesign --verify --verbose=2 "$DMG_PATH"
+
+echo "==> Notarizace DMG"
+API_KEY_ABS="$(cd "$(dirname "$API_KEY")" && pwd)/$(basename "$API_KEY")"
+xcrun notarytool submit "$DMG_PATH" \
+  --key "$API_KEY_ABS" \
+  --key-id "$API_KEY_ID" \
+  --issuer "$API_ISSUER" \
+  --wait
+
+echo "==> Staple DMG"
+xcrun stapler staple "$DMG_PATH"
+xcrun stapler validate "$DMG_PATH"
+
+DEST_DMG="$ROOT/dist-mac/$DMG_NAME"
 mkdir -p "$ROOT/dist-mac"
-cp -f "$FINAL_ZIP" "$DEST_ZIP"
+cp -f "$DMG_PATH" "$DEST_DMG"
 
 echo
 echo "Hotovo."
 echo "  App:  $APP"
-echo "  Zip:  $FINAL_ZIP"
-echo "  Copy: $DEST_ZIP"
+echo "  DMG:  $DMG_PATH"
+echo "  Copy: $DEST_DMG"
 echo "  Bundle ID: $BUNDLE_ID · Team: $TEAM_ID"
 echo
 echo "Nahraj na GitHub Release:"
-echo "  gh release upload v${VERSION} \"$DEST_ZIP\" --clobber"
-echo "  # nebo nový tag: gh release create v${VERSION} \"$DEST_ZIP\""
+echo "  gh release upload v${VERSION} \"$DEST_DMG\" --clobber"
+echo "  # nebo nový tag: gh release create v${VERSION} \"$DEST_DMG\""
