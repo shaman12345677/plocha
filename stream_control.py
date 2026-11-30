@@ -1,6 +1,7 @@
 """Host-side ovládání pro WebRTC DataChannel: myš, klávesnice, schránka, soubory.
 
 Klient posílá JSON zprávy; host je aplikuje na lokální systém.
+Schránku v produkci řeší RustDesk — Vibe sync je vypnutý (VIBE_CLIPBOARD_ENABLED).
 """
 
 from __future__ import annotations
@@ -20,6 +21,8 @@ DROP_DIR_NAME = "VibeDrops"
 CLIP_MAX_CHARS = 40_000
 CLIP_IMG_MAX_BYTES = 12 * 1024 * 1024
 FILE_PROGRESS_EVERY = 256_000
+# Schránka = RustDesk. Vibe WebRTC clipboard sync nechat vypnutý.
+VIBE_CLIPBOARD_ENABLED = False
 
 _FILE_LOCK = threading.Lock()
 _OPEN_FILES: dict[str, dict[str, Any]] = {}
@@ -1307,7 +1310,11 @@ def handle_file_message(msg: dict[str, Any]) -> dict[str, Any] | None:
                 "size": size,
                 "purpose": purpose,
             }
-            if purpose == "clipboard" and Path(path).exists():
+            if (
+                VIBE_CLIPBOARD_ENABLED
+                and purpose == "clipboard"
+                and Path(path).exists()
+            ):
                 queue_clip_path = str(path)
     if queue_clip_path:
         _queue_clipboard_file(queue_clip_path)
@@ -1396,20 +1403,26 @@ def handle_control_message(msg: dict[str, Any]) -> dict[str, Any] | None:
         stream_log.tick(f"rx_{kind}")
         key_event(str(msg.get("k") or ""), kind == "kd", str(msg.get("code") or "") or None)
         return None
-    if kind == "clip":
-        text = str(msg.get("text") or "")
-        if len(text) > CLIP_MAX_CHARS:
-            text = text[:CLIP_MAX_CHARS]
-        stream_log.event("clip", f"len={len(text)}")
-        stream_log.tick("rx_clip")
-        apply_clipboard_snapshot({"kind": "text", "text": text})
-        return None
-    if kind == "clip_get":
-        snap = read_clipboard_snapshot()
-        if snap and snap.get("kind") == "text":
-            return {"t": "clip", "text": str(snap.get("text") or ""), "seq": msg.get("seq")}
-        return {"t": "clip", "text": get_clipboard_text(), "seq": msg.get("seq")}
-    if kind in ("clip_img_meta", "clip_img_chunk", "clip_img_done"):
+    if kind in ("clip", "clip_get", "clip_img_meta", "clip_img_chunk", "clip_img_done"):
+        if not VIBE_CLIPBOARD_ENABLED:
+            return None
+        if kind == "clip":
+            text = str(msg.get("text") or "")
+            if len(text) > CLIP_MAX_CHARS:
+                text = text[:CLIP_MAX_CHARS]
+            stream_log.event("clip", f"len={len(text)}")
+            stream_log.tick("rx_clip")
+            apply_clipboard_snapshot({"kind": "text", "text": text})
+            return None
+        if kind == "clip_get":
+            snap = read_clipboard_snapshot()
+            if snap and snap.get("kind") == "text":
+                return {
+                    "t": "clip",
+                    "text": str(snap.get("text") or ""),
+                    "seq": msg.get("seq"),
+                }
+            return {"t": "clip", "text": get_clipboard_text(), "seq": msg.get("seq")}
         return handle_clip_image_message(msg)
     if kind in ("file_meta", "file_chunk", "file_done"):
         return handle_file_message(msg)

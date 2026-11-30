@@ -1,0 +1,25 @@
+Vibe + RustDesk
+===============
+
+Na KAŽDÉM PC, které chceš streamovat / ze kterého se připojuješ:
+
+1) Spusť Vibe → Nastavení → STREAM / RUSTDESK HOST
+2) Vyplň stejné „Společné heslo“ na všech PC
+3) Klikni „Připravit tento PC“
+   - stáhne a tiše nainstaluje RustDesk
+   - nainstaluje službu (start se systémem)
+   - nastaví permanentní heslo
+   - načte lokální RustDesk ID
+   - Windows: jednou UAC (admin)
+   - Mac: admin heslo + jednou zapni
+     Zpřístupnění a Nahrávání obrazovky pro RustDesk
+
+4) ID + heslo se po LAN pošlou ostatním Vibe automaticky
+   (UDP, stejně jako sync vstupů monitoru). Pole u zařízení
+   se doplní sama — nemusíš je kopírovat ručně.
+
+5) Klikni na zařízení ve Vibe → otevře se RustDesk session.
+
+Ruční override ID/hesla u PC1–PC3 v Nastavení pořád funguje.
+
+Bez „Připravit“ / bez RD ID se dál použije starý WebRTC stream.

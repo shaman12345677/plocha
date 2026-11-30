@@ -43,15 +43,50 @@ SIGNAL_PORT = 50007
 MIN_STREAM_FPS = 60.0
 # Auto = max šířka pro použitelný obraz; „native“ v ⚙ = plné rozlišení zdroje.
 AUTO_MAX_WIDTH = 1920
-# aiortc zpracovává každý RTP paket v Pythonu — nad ~15 Mb/s se fronty
-# hromadí a roste odezva. 8 Mb/s stačí na 1080p plochu @60.
-DEFAULT_BITRATE_BPS = 8_000_000
+# aiortc Python RTP: bezpečný strop ~15 Mb/s. SW x264 potřebuje víc bitů
+# než RustDesk HW — proto RD vzorec × SW_SCALE (jinak ~4 Mb/s = rozmazaný text).
+DEFAULT_BITRATE_BPS = 10_000_000
 MIN_ENCODER_BITRATE_BPS = 2_000_000
-MAX_ENCODER_BITRATE_BPS = 20_000_000
+MAX_ENCODER_BITRATE_BPS = 15_000_000
+# RustDesk base_bitrate je pro NVENC/VT; libx264 zerolatency ≈ 2.5× žíznivější.
+SW_BITRATE_SCALE = 2.5
 UDP_SOCKET_BUFFER = 8 * 1024 * 1024
 # Vynucený keyframe (PLI) max 1× za tuto dobu — jinak při ztrátách vzniká
 # smyčka: ztráta → PLI → velký keyframe → další ztráty.
 MIN_FORCED_KEYFRAME_INTERVAL_S = 0.5
+# RustDesk video_qos: první chvíli nesnižovat bitrate.
+QOS_PROTECT_S = 8.0
+# Floor výš — REMB nesmí shodit ostrost textu na „kostky“.
+QOS_MIN_RATIO = {
+    "best": 0.75,
+    "balanced": 0.65,
+    "speed": 0.45,
+}
+# Quality ratios (vyšší než holý RD — desktop text).
+BR_BEST = 2.0
+BR_BALANCED = 1.35
+BR_SPEED = 0.85
+QUALITY_RATIOS = {
+    "best": BR_BEST,
+    "balanced": BR_BALANCED,
+    "speed": BR_SPEED,
+}
+# RustDesk libs/scrap codec.rs — RESOLUTION_PRESETS (kbps).
+_RD_RESOLUTION_PRESETS: tuple[tuple[int, int, int], ...] = (
+    (640, 480, 400),
+    (800, 600, 500),
+    (1024, 768, 800),
+    (1280, 720, 1000),
+    (1366, 768, 1100),
+    (1440, 900, 1300),
+    (1600, 900, 1500),
+    (1920, 1080, 2073),
+    (2048, 1080, 2200),
+    (2560, 1440, 3000),
+    (3440, 1440, 4000),
+    (3840, 2160, 5000),
+    (7680, 4320, 12000),
+)
 CONTROL_CHANNEL = "vibe"
 INPUT_CHANNEL = "vibe-input"
 FILE_CHUNK_BYTES = 12_000
@@ -81,62 +116,261 @@ def _path_name_from_ack(reply: dict[str, Any] | None) -> str:
     return path.replace("\\", "/").rstrip("/").split("/")[-1]
 
 
-def _encoder_candidates() -> list[str]:
-    """Dočasně jen libx264 — HW bitstream (NVENC/VT) způsoboval šum na druhé straně."""
-    return ["libx264"]
+def normalize_quality(value: str | None) -> str:
+    text = str(value or "best").strip().lower()
+    if text in ("speed", "low", "fast"):
+        return "speed"
+    if text in ("balanced", "normal", "medium"):
+        return "balanced"
+    return "best"
 
 
-def _open_video_encoder(width: int, height: int, bitrate: int, fps: float = 60.0):
+def base_bitrate_kbps(width: int, height: int) -> int:
+    """RustDesk `base_bitrate` — kbps podle nejbližšího resolution presetu."""
+    w = max(1, int(width))
+    h = max(1, int(height))
+    pixels = w * h
+    best = min(
+        _RD_RESOLUTION_PRESETS,
+        key=lambda preset: abs(preset[0] * preset[1] - pixels),
+    )
+    preset_pixels = best[0] * best[1]
+    preset_br = best[2]
+    return max(100, int(round(preset_br * (pixels / preset_pixels))))
+
+
+def calc_bitrate_bps(
+    width: int,
+    height: int,
+    quality: str = "balanced",
+    *,
+    h264: bool = True,
+    allow_hw: bool = False,
+) -> int:
+    """RustDesk `calc_bitrate` + SW_SCALE (HW čísla nestačí pro libx264 desktop)."""
+    ratio = QUALITY_RATIOS.get(normalize_quality(quality), BR_BALANCED)
+    base = float(base_bitrate_kbps(width, height)) * float(ratio)
+    threshold = 2000.0
+    decay = 0.001
+    if h264:
+        factor = (
+            1.0 + 1.0 / (1.0 + (base - threshold) * decay)
+            if base > threshold
+            else 2.0
+        )
+    else:
+        factor = (
+            1.0 + 0.5 / (1.0 + (base - threshold) * decay)
+            if base > threshold
+            else 1.5
+        )
+    kbps = float(base * factor)
+    if not allow_hw:
+        kbps *= SW_BITRATE_SCALE
+    bps = max(MIN_ENCODER_BITRATE_BPS, min(MAX_ENCODER_BITRATE_BPS, int(kbps * 1000)))
+    return bps
+
+
+def _encoder_candidates(*, allow_hw: bool = True) -> list[str]:
+    """Jako RustDesk: nejdřív HW (NVENC/VT/AMF/QSV), pak libx264 fallback."""
+    if not allow_hw:
+        return ["libx264"]
+    names: list[str] = []
+    if sys.platform == "win32":
+        names.extend(["h264_nvenc", "h264_amf", "h264_qsv"])
+    elif sys.platform == "darwin":
+        names.append("h264_videotoolbox")
+    names.append("libx264")
+    return names
+
+
+def _x264_profile(quality: str) -> dict[str, Any]:
+    """Nižší CRF + aq-mode=3 = ostřejší text na ploše (RD CQP idea → x264)."""
+    q = normalize_quality(quality)
+    if q == "best":
+        return {
+            "crf": 16,
+            "preset": "veryfast",
+            "profile": "high",
+            "profile_cap": "High",
+            "extra": "aq-mode=3:aq-strength=1.2:deblock=-1,-1",
+        }
+    if q == "speed":
+        return {
+            "crf": 22,
+            "preset": "ultrafast",
+            "profile": "baseline",
+            "profile_cap": "Baseline",
+            "extra": "aq-mode=3",
+        }
+    return {
+        "crf": 18,
+        "preset": "veryfast",
+        "profile": "high",
+        "profile_cap": "High",
+        "extra": "aq-mode=3:aq-strength=1.0",
+    }
+
+
+def _open_video_encoder(
+    width: int,
+    height: int,
+    bitrate: int,
+    fps: float = 60.0,
+    *,
+    quality: str = "balanced",
+    allow_hw: bool = False,
+):
     import av
 
     bitrate = max(MIN_ENCODER_BITRATE_BPS, min(MAX_ENCODER_BITRATE_BPS, int(bitrate)))
-    kbps = max(1000, bitrate // 1000)
+    kbps = max(400, bitrate // 1000)
     frame_rate = max(30, min(120, int(round(float(fps)))))
-    if "libx264" not in av.codecs_available:
-        raise RuntimeError("libx264 není dostupný")
-    ctx = av.CodecContext.create("libx264", "w")
-    ctx.width = width
-    ctx.height = height
-    ctx.pix_fmt = "yuv420p"
-    ctx.bit_rate = bitrate
-    ctx.framerate = fractions.Fraction(frame_rate, 1)
-    ctx.time_base = fractions.Fraction(1, frame_rate)
-    # Pozor: x264 volby (keyint, vbv…) PyAV předá jen přes „x264-params“,
-    # samostatné klíče libx264 tiše ignoruje.
-    # CRF = stálá kvalita (ostrý text na statické ploše), VBV = strop toku.
-    x264_params = ":".join(
-        [
-            "crf=21",
-            f"vbv-maxrate={kbps}",
-            f"vbv-bufsize={max(500, kbps // 4)}",
-            f"keyint={frame_rate * 2}",
-            f"min-keyint={frame_rate}",
-            "scenecut=0",
-            "rc-lookahead=0",
-            "sync-lookahead=0",
-            "sliced-threads=1",
-        ]
-    )
-    ctx.options = {
-        "preset": "superfast",
-        "tune": "zerolatency",
-        "profile": "baseline",
-        "level": "51",
-        "threads": "0",
-        "x264-params": x264_params,
-    }
-    ctx.profile = "Baseline"
+    quality = normalize_quality(quality)
+    last_error: Exception | None = None
     global _LAST_ENCODER_NAME
-    _LAST_ENCODER_NAME = "libx264"
-    stream_log.event(
-        "encoder",
-        f"libx264 @ {bitrate // 1_000_000}Mb/s {width}x{height} @{frame_rate}",
-    )
-    print(
-        f"Stream enkóder: libx264 @ {bitrate // 1_000_000} Mb/s "
-        f"{width}x{height} @{frame_rate}"
-    )
-    return ctx
+
+    for name in _encoder_candidates(allow_hw=allow_hw):
+        if name not in av.codecs_available:
+            continue
+        try:
+            if name == "libx264":
+                ctx = av.CodecContext.create("libx264", "w")
+                ctx.width = width
+                ctx.height = height
+                ctx.pix_fmt = "yuv420p"
+                ctx.bit_rate = bitrate
+                ctx.framerate = fractions.Fraction(frame_rate, 1)
+                ctx.time_base = fractions.Fraction(1, frame_rate)
+                prof = _x264_profile(quality)
+                # VBV strop = bitrate; buf větší = méně škrcení ostrých framů.
+                # Pozor: x264 volby jen přes „x264-params“.
+                parts = [
+                    f"crf={prof['crf']}",
+                    f"vbv-maxrate={kbps}",
+                    f"vbv-bufsize={max(kbps, kbps // 2)}",
+                    f"keyint={frame_rate * 2}",
+                    f"min-keyint={frame_rate}",
+                    "scenecut=0",
+                    "rc-lookahead=0",
+                    "sync-lookahead=0",
+                    "sliced-threads=1",
+                    "bframes=0",
+                ]
+                extra = str(prof.get("extra") or "").strip()
+                if extra:
+                    parts.append(extra)
+                x264_params = ":".join(parts)
+                ctx.options = {
+                    "preset": prof["preset"],
+                    "tune": "zerolatency",
+                    "profile": prof["profile"],
+                    "level": "51",
+                    "threads": "0",
+                    "x264-params": x264_params,
+                }
+                ctx.profile = prof["profile_cap"]
+                _LAST_ENCODER_NAME = f"libx264/{quality}"
+                stream_log.event(
+                    "encoder",
+                    f"{_LAST_ENCODER_NAME} @ {kbps}kb/s {width}x{height} @{frame_rate}",
+                )
+                return ctx
+
+            # HW path jako RustDesk — Annex-B + SPS/PPS řeší _encode_frame.
+            ctx = av.CodecContext.create(name, "w")
+            ctx.width = width
+            ctx.height = height
+            ctx.pix_fmt = "nv12" if "videotoolbox" in name or "nvenc" in name else "yuv420p"
+            # VT/NVENC umí yuv420p přes swscale uvnitř FFmpeg — jistota kompatibility.
+            try:
+                ctx.pix_fmt = "yuv420p"
+            except Exception:
+                pass
+            ctx.bit_rate = bitrate
+            ctx.framerate = fractions.Fraction(frame_rate, 1)
+            ctx.time_base = fractions.Fraction(1, frame_rate)
+            opts: dict[str, str] = {
+                "g": str(frame_rate * 2),
+                "bf": "0",
+            }
+            if "nvenc" in name:
+                # RustDesk: Best → CQP, jinak CBR; low-latency preset.
+                if quality == "best":
+                    opts.update(
+                        {
+                            "rc": "constqp",
+                            "qp": "18",
+                            "preset": "p5",
+                            "tune": "ll",
+                            "zerolatency": "1",
+                            "profile": "high",
+                        }
+                    )
+                elif quality == "speed":
+                    opts.update(
+                        {
+                            "rc": "cbr",
+                            "preset": "p1",
+                            "tune": "ull",
+                            "zerolatency": "1",
+                        }
+                    )
+                else:
+                    opts.update(
+                        {
+                            "rc": "cbr",
+                            "preset": "p4",
+                            "tune": "ll",
+                            "zerolatency": "1",
+                            "profile": "high",
+                        }
+                    )
+            elif "videotoolbox" in name:
+                # realtime + vyšší bitrate = ostřejší text; profile main.
+                opts.update(
+                    {
+                        "realtime": "1",
+                        "allow_sw": "0",
+                        "profile": "main",
+                    }
+                )
+                if quality == "best":
+                    opts["profile"] = "high"
+            elif "amf" in name:
+                opts.update(
+                    {
+                        "usage": "ultralowlatency",
+                        "quality": "quality" if quality == "best" else "speed",
+                        "rc": "cqp" if quality == "best" else "cbr",
+                    }
+                )
+                if quality == "best":
+                    opts["qp_i"] = "18"
+                    opts["qp_p"] = "18"
+            elif "qsv" in name:
+                opts.update(
+                    {
+                        "look_ahead": "0",
+                        "bf": "0",
+                        "preset": "veryfast" if quality != "best" else "medium",
+                    }
+                )
+            ctx.options = opts
+            _LAST_ENCODER_NAME = f"{name}/{quality}"
+            stream_log.event(
+                "encoder",
+                f"{_LAST_ENCODER_NAME} @ {kbps}kb/s {width}x{height} @{frame_rate}",
+            )
+            return ctx
+        except Exception as error:
+            last_error = error
+            stream_log.event("encoder_fail", f"{name}: {error}")
+            continue
+
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("Žádný H.264 enkóder není dostupný")
 
 
 def last_encoder_name() -> str:
@@ -144,7 +378,7 @@ def last_encoder_name() -> str:
 
 
 def _tune_aiortc_codecs() -> None:
-    """aiortc defaultně maže 30 fps, ~1–3 Mb/s a REMB ještě stáhne tok skoro na nulu."""
+    """aiortc defaultně maže 30 fps, ~1–3 Mb/s; REMB soft-clamp podle RustDesk QoS."""
     try:
         from aiortc.codecs import h264, vpx
     except Exception:
@@ -158,17 +392,35 @@ def _tune_aiortc_codecs() -> None:
     vpx.MIN_BITRATE = MIN_ENCODER_BITRATE_BPS
     vpx.DEFAULT_BITRATE = DEFAULT_BITRATE_BPS
 
-    def _floor_bitrate_prop(cls) -> None:
+    def _soft_bitrate_prop(cls) -> None:
         try:
             def _get(self) -> int:  # type: ignore[no-untyped-def]
                 return int(getattr(self, "_forced_bitrate", DEFAULT_BITRATE_BPS))
 
             def _set(self, bitrate: int) -> None:  # type: ignore[no-untyped-def]
-                # REMB nesmí stáhnout pod session target (jinak ~12 Mb/s a kostky).
-                floor = int(
-                    getattr(self, "_session_bitrate", MIN_ENCODER_BITRATE_BPS)
+                # Soft adaptive: REMB smí klesat k flooru; ceiling = session target.
+                # Prvních QOS_PROTECT_S drží target (RustDesk new-connection protect).
+                target = int(
+                    getattr(self, "_session_target", DEFAULT_BITRATE_BPS)
                 )
-                self._forced_bitrate = max(floor, int(bitrate))
+                floor = int(
+                    getattr(self, "_session_bitrate_floor", MIN_ENCODER_BITRATE_BPS)
+                )
+                protect_until = float(getattr(self, "_qos_protect_until", 0.0) or 0.0)
+                want = int(bitrate)
+                if time.monotonic() < protect_until:
+                    self._forced_bitrate = max(floor, target)
+                    stream_log.tick("qos_protect")
+                    return
+                clamped = max(floor, min(target, want))
+                prev = int(getattr(self, "_forced_bitrate", target))
+                if abs(clamped - prev) / max(1, prev) > 0.08:
+                    stream_log.event(
+                        "qos_br",
+                        f"{prev // 1000}→{clamped // 1000}kb/s "
+                        f"(floor={floor // 1000} target={target // 1000})",
+                    )
+                self._forced_bitrate = clamped
 
             cls.target_bitrate = property(_get, _set)  # type: ignore[method-assign]
         except Exception:
@@ -178,8 +430,8 @@ def _tune_aiortc_codecs() -> None:
         from aiortc.codecs.h264 import H264Encoder
         from aiortc.codecs.vpx import Vp8Encoder
 
-        _floor_bitrate_prop(H264Encoder)
-        _floor_bitrate_prop(Vp8Encoder)
+        _soft_bitrate_prop(H264Encoder)
+        _soft_bitrate_prop(Vp8Encoder)
     except Exception:
         pass
 
@@ -191,10 +443,8 @@ def _tune_aiortc_codecs() -> None:
 
         def _init(self, kind, transport):  # type: ignore[no-untyped-def]
             _orig_init(self, kind, transport)
-            self._RTCRtpReceiver__remote_bitrate_estimator = None
+            # REMB estimator necháme — soft clamp je v target_bitrate setteru.
             # Capacity musí stačit na 1 velký keyframe (jinak se nikdy nesloží).
-            # NACK nechat zapnutý: bez něj ztracený paket zablokuje jitter buffer,
-            # dokud se nenaplní (zamrznutí), a pak dekodér dává šum / zelenou.
             if kind == "video":
                 self._RTCRtpReceiver__jitter_buffer = JitterBuffer(
                     capacity=512, prefetch=0, is_video=True
@@ -206,11 +456,11 @@ def _tune_aiortc_codecs() -> None:
         _orig_nack = RTCRtpReceiver._send_rtcp_nack
 
         async def _send_rtcp_pli(self, media_ssrc):  # type: ignore[no-untyped-def]
-            stream_log.tick("rx_pli")  # ztráta / chyba dekódu → žádám keyframe
+            stream_log.tick("rx_pli")
             await _orig_pli(self, media_ssrc)
 
         async def _send_rtcp_nack(self, media_ssrc, lost):  # type: ignore[no-untyped-def]
-            stream_log.tick("rx_nack", len(lost))  # ztracené pakety
+            stream_log.tick("rx_nack", len(lost))
             await _orig_nack(self, media_ssrc, lost)
 
         RTCRtpReceiver._send_rtcp_pli = _send_rtcp_pli  # type: ignore[method-assign]
@@ -220,8 +470,6 @@ def _tune_aiortc_codecs() -> None:
 
     # Stock decoder_worker — žádný custom numpy/coalesce (způsoboval šum).
 
-    # Velký UDP buffer: Windows má výchozí jen 64 KB → když Python chvíli
-    # nestíhá, OS zahodí pakety (tisíce NACK/s, šum, zelená obrazovka).
     try:
         import socket as _socket
 
@@ -248,48 +496,152 @@ def _tune_aiortc_codecs() -> None:
     except Exception as error:
         print(f"UDP buffer patch selhal: {error}")
 
-    # Historie pro retransmisi (NACK) musí pojmout celý keyframe (stock 128 paketů).
     try:
         from aiortc import rtcrtpsender as _sender_mod
 
         _sender_mod.RTP_HISTORY_SIZE = 2048
-        # Přijímač: NackGenerator jinak zapomene ztrátu starší než 128 paketů →
-        # ztráta na začátku velkého keyframe se nikdy nevyžádá → zaseknutí.
         from aiortc import rtcrtpreceiver as _receiver_mod
 
         _receiver_mod.RTP_HISTORY_SIZE = 512
     except Exception as error:
         print(f"RTP history patch selhal: {error}")
 
-    # REMB úplně ignoruj — na LAN jinak stáhne tok na ~2 Mb/s.
+    # REMB propustit (soft clamp v property); PLI/NACK jen logovat.
     try:
         from aiortc import rtcrtpsender
-        from aiortc.rtp import RTCP_PSFB_APP, RtcpPsfbPacket
+        from aiortc.rtp import RTCP_PSFB_APP, RTCP_PSFB_PLI, RtcpPsfbPacket, RtcpRtpfbPacket
 
         _orig_rtcp = rtcrtpsender.RTCRtpSender._handle_rtcp_packet
-
-        from aiortc.rtp import RTCP_PSFB_PLI, RtcpRtpfbPacket
 
         async def _handle_rtcp_packet(self, packet):  # type: ignore[no-untyped-def]
             if isinstance(packet, RtcpPsfbPacket):
                 if packet.fmt == RTCP_PSFB_APP:
-                    return
-                if packet.fmt == RTCP_PSFB_PLI:
-                    stream_log.tick("tx_pli")  # příjemce chce keyframe
+                    stream_log.tick("rx_remb")
+                elif packet.fmt == RTCP_PSFB_PLI:
+                    stream_log.tick("tx_pli")
+                    # Při PLI storm radši snížit target než posílat obří KF dokola.
+                    encoder = getattr(self, "_RTCRtpSender__encoder", None)
+                    if encoder is not None:
+                        target = int(
+                            getattr(encoder, "_session_target", DEFAULT_BITRATE_BPS)
+                        )
+                        floor = int(
+                            getattr(
+                                encoder,
+                                "_session_bitrate_floor",
+                                MIN_ENCODER_BITRATE_BPS,
+                            )
+                        )
+                        cur = int(
+                            getattr(encoder, "_forced_bitrate", target)
+                        )
+                        if time.monotonic() >= float(
+                            getattr(encoder, "_qos_protect_until", 0.0) or 0.0
+                        ):
+                            reduced = max(floor, int(cur * 0.85))
+                            if reduced < cur:
+                                encoder._forced_bitrate = reduced
+                                stream_log.tick("qos_fps")
+                                stream_log.event(
+                                    "qos_pli_br",
+                                    f"{cur // 1000}→{reduced // 1000}kb/s",
+                                )
             elif isinstance(packet, RtcpRtpfbPacket):
                 stream_log.tick("tx_nack", len(getattr(packet, "lost", []) or []))
             await _orig_rtcp(self, packet)
 
         rtcrtpsender.RTCRtpSender._handle_rtcp_packet = _handle_rtcp_packet  # type: ignore[method-assign]
     except Exception as error:
-        print(f"REMB patch selhal: {error}")
+        print(f"REMB/QoS patch selhal: {error}")
 
     try:
         import av
         from aiortc.codecs.h264 import H264Encoder
 
+        def _split_annex_b_nals(data: bytes) -> list[bytes]:
+            if not data:
+                return []
+            # Najdi start kódy 00 00 01 / 00 00 00 01.
+            starts: list[int] = []
+            i = 0
+            n = len(data)
+            while i + 3 < n:
+                if data[i : i + 3] == b"\x00\x00\x01":
+                    starts.append(i)
+                    i += 3
+                    continue
+                if data[i : i + 4] == b"\x00\x00\x00\x01":
+                    starts.append(i)
+                    i += 4
+                    continue
+                i += 1
+            if not starts:
+                return [data]
+            nals: list[bytes] = []
+            for idx, start in enumerate(starts):
+                end = starts[idx + 1] if idx + 1 < len(starts) else n
+                # payload bez start kódu
+                sc = 4 if data[start : start + 4] == b"\x00\x00\x00\x01" else 3
+                nal = data[start + sc : end]
+                if nal:
+                    nals.append(nal)
+            return nals
+
+        def _annex_b(data: bytes, codec_name: str) -> bytes:
+            """HW často dává AVCC — WebRTC potřebuje Annex-B."""
+            if not data or "libx264" in codec_name:
+                return data
+            # Už Annex-B?
+            if data.startswith(b"\x00\x00\x00\x01") or data.startswith(b"\x00\x00\x01"):
+                return data
+            try:
+                bsf = av.BitStreamFilterContext("h264_mp4toannexb")
+                packets = []
+                packet = av.Packet(data)
+                for out in bsf.filter(packet):
+                    packets.append(bytes(out))
+                for out in bsf.flush():
+                    packets.append(bytes(out))
+                if packets:
+                    return b"".join(packets)
+            except Exception as error:
+                stream_log.event("annexb_fail", str(error))
+            return data
+
+        def _cache_sps_pps(self, annex: bytes) -> None:
+            for nal in _split_annex_b_nals(annex):
+                if not nal:
+                    continue
+                ntype = nal[0] & 0x1F
+                if ntype == 7:
+                    self._h264_sps = nal
+                elif ntype == 8:
+                    self._h264_pps = nal
+
+        def _ensure_sps_pps(self, annex: bytes, is_key: bool) -> bytes:
+            """Jako RustDesk/WebRTC: IDR bez SPS/PPS = šum — doplň cache."""
+            self._cache_sps_pps(annex)
+            if not is_key:
+                return annex
+            has_sps = has_pps = False
+            for nal in _split_annex_b_nals(annex):
+                ntype = nal[0] & 0x1F
+                if ntype == 7:
+                    has_sps = True
+                elif ntype == 8:
+                    has_pps = True
+            sps = getattr(self, "_h264_sps", None)
+            pps = getattr(self, "_h264_pps", None)
+            if (has_sps and has_pps) or sps is None or pps is None:
+                return annex
+            out = bytearray()
+            out += b"\x00\x00\x00\x01" + sps
+            out += b"\x00\x00\x00\x01" + pps
+            out += annex
+            stream_log.tick("sps_pps_inject")
+            return bytes(out)
+
         def _encode_frame(self, frame, force_keyframe):  # type: ignore[no-untyped-def]
-            """libx264 stock-like — bez HW / Annex-B BSF."""
             bitrate = max(
                 MIN_ENCODER_BITRATE_BPS,
                 min(MAX_ENCODER_BITRATE_BPS, int(self.target_bitrate)),
@@ -297,11 +649,17 @@ def _tune_aiortc_codecs() -> None:
             frame_rate = max(
                 30, min(120, int(getattr(self, "_session_fps", 60)))
             )
+            quality = normalize_quality(
+                str(getattr(self, "_session_quality", "best"))
+            )
+            allow_hw = bool(getattr(self, "_session_allow_hw", True))
             if self.codec and (
                 frame.width != self.codec.width
                 or frame.height != self.codec.height
                 or int(getattr(self, "_codec_fps", 60)) != frame_rate
-                or abs(bitrate - int(self.codec.bit_rate or 0)) / max(1, bitrate) > 0.15
+                or str(getattr(self, "_codec_quality", "")) != quality
+                or bool(getattr(self, "_codec_allow_hw", True)) != allow_hw
+                or abs(bitrate - int(self.codec.bit_rate or 0)) / max(1, bitrate) > 0.18
             ):
                 self.buffer_data = b""
                 self.buffer_pts = None
@@ -325,28 +683,92 @@ def _tune_aiortc_codecs() -> None:
                 frame.pict_type = av.video.frame.PictureType.NONE
 
             if self.codec is None:
-                self.codec = _open_video_encoder(
-                    frame.width, frame.height, bitrate, frame_rate
-                )
+                try:
+                    self.codec = _open_video_encoder(
+                        frame.width,
+                        frame.height,
+                        bitrate,
+                        frame_rate,
+                        quality=quality,
+                        allow_hw=allow_hw,
+                    )
+                except Exception as error:
+                    stream_log.event("encoder_open_fail", str(error))
+                    self.codec = _open_video_encoder(
+                        frame.width,
+                        frame.height,
+                        bitrate,
+                        frame_rate,
+                        quality=quality,
+                        allow_hw=False,
+                    )
                 self._forced_bitrate = bitrate
                 self._codec_fps = frame_rate
+                self._codec_quality = quality
+                self._codec_allow_hw = allow_hw
+                self._codec_name = last_encoder_name()
+                self._hw_warmup_until = time.monotonic() + 3.0
+                self._hw_empty = 0
+                self._h264_sps = None
+                self._h264_pps = None
 
             data_to_send = b""
+            got_key = False
             t_enc = time.perf_counter()
-            for package in self.codec.encode(frame):
-                if package.is_keyframe:
-                    stream_log.tick("enc_key")
-                data_to_send += bytes(package)
+            try:
+                for package in self.codec.encode(frame):
+                    if package.is_keyframe:
+                        got_key = True
+                        stream_log.tick("enc_key")
+                    data_to_send += bytes(package)
+            except Exception as error:
+                stream_log.event("enc_err", str(error))
+                empty = getattr(self, "_hw_empty", 0) + 1
+                self._hw_empty = empty
+                # VT warm-up / občasný fail — neházej hned SW (RustDesk 3-strike).
+                if empty >= 8 or time.monotonic() > float(
+                    getattr(self, "_hw_warmup_until", 0.0)
+                ):
+                    try:
+                        self.codec.close()
+                    except Exception:
+                        pass
+                    self.codec = None
+                    self._session_allow_hw = False
+                    stream_log.event("encoder_fallback_sw", str(error))
+                return
             enc_ms = (time.perf_counter() - t_enc) * 1000
             stream_log.tick("enc_frame")
             if enc_ms > 25:
                 stream_log.tick("enc_slow")
                 if enc_ms > 50:
                     stream_log.event("enc_slow", f"{enc_ms:.0f}ms")
-            if data_to_send:
-                yield from H264Encoder._packetize(
-                    H264Encoder._split_bitstream(data_to_send)
-                )
+            if not data_to_send:
+                # VideoToolbox warm-up: prázdný výstup ≠ chyba (~0.5–1 s).
+                self._hw_empty = getattr(self, "_hw_empty", 0) + 1
+                if (
+                    "videotoolbox" in str(getattr(self, "_codec_name", ""))
+                    and time.monotonic()
+                    < float(getattr(self, "_hw_warmup_until", 0.0))
+                ):
+                    stream_log.tick("enc_warmup")
+                    return
+                if self._hw_empty >= 12:
+                    stream_log.event("encoder_fallback_sw", "empty_output")
+                    try:
+                        self.codec.close()
+                    except Exception:
+                        pass
+                    self.codec = None
+                    self._session_allow_hw = False
+                return
+            self._hw_empty = 0
+            codec_name = str(getattr(self, "_codec_name", "libx264"))
+            data_to_send = _annex_b(data_to_send, codec_name)
+            data_to_send = _ensure_sps_pps(self, data_to_send, got_key or force_keyframe)
+            yield from H264Encoder._packetize(
+                H264Encoder._split_bitstream(data_to_send)
+            )
 
         H264Encoder._encode_frame = _encode_frame  # type: ignore[method-assign]
     except Exception as error:
@@ -360,15 +782,18 @@ def _h264_encode_available() -> bool:
     try:
         import av
 
-        return any(name in av.codecs_available for name in _encoder_candidates())
+        return any(
+            name in av.codecs_available
+            for name in _encoder_candidates(allow_hw=True)
+        )
     except Exception:
         return False
 
 
 def _prefer_codec(pc: RTCPeerConnection, codec: str | None) -> None:
-    """Seřadí kodeky podle preference. 'auto' nechá výchozí pořadí aiortc."""
+    """Seřadí kodeky podle preference. 'auto' / 'h264_hw' → H264."""
     text = str(codec or "auto").lower()
-    if text in ("auto", ""):
+    if text in ("auto", "", "h264_hw"):
         if not _h264_encode_available():
             return
         text = "h264"
@@ -401,26 +826,50 @@ def _prefer_codec(pc: RTCPeerConnection, codec: str | None) -> None:
 
 
 def _force_sender_bitrate(
-    pc: RTCPeerConnection, bps: int, fps: float = 60.0
+    pc: RTCPeerConnection,
+    bps: int,
+    fps: float = 60.0,
+    *,
+    quality: str = "balanced",
+    allow_hw: bool = False,
+    session_started: float | None = None,
 ) -> None:
-    floor = max(
+    """Nastav session target + QoS floor (RustDesk-like). Nesmí přepsat REMB na pevnou hodnotu."""
+    quality = normalize_quality(quality)
+    target = max(
         MIN_ENCODER_BITRATE_BPS, min(MAX_ENCODER_BITRATE_BPS, int(bps))
     )
+    min_ratio = QOS_MIN_RATIO.get(quality, 0.4)
+    floor = max(MIN_ENCODER_BITRATE_BPS, int(target * min_ratio))
+    started = float(session_started if session_started is not None else time.monotonic())
+    protect_until = started + QOS_PROTECT_S
     for sender in pc.getSenders():
         encoder = getattr(sender, "_RTCRtpSender__encoder", None)
         if encoder is None:
             continue
         try:
-            encoder._session_bitrate = floor
+            encoder._session_target = target
+            encoder._session_bitrate = target  # zpětná kompatibilita
+            encoder._session_bitrate_floor = floor
             encoder._session_fps = max(30, min(120, int(round(float(fps)))))
+            encoder._session_quality = quality
+            encoder._session_allow_hw = bool(allow_hw)
+            encoder._qos_protect_until = protect_until
         except Exception:
             pass
-        if hasattr(encoder, "target_bitrate"):
-            encoder.target_bitrate = floor
+        # Při protect / pod floorem vytáhni nahoru; jinak nech REMB.
+        try:
+            current = int(getattr(encoder, "_forced_bitrate", 0) or 0)
+        except Exception:
+            current = 0
+        if time.monotonic() < protect_until or current < floor or current <= 0:
+            if hasattr(encoder, "target_bitrate"):
+                encoder.target_bitrate = target
         codec = getattr(encoder, "codec", None)
         if codec is not None and hasattr(codec, "bit_rate"):
             try:
-                codec.bit_rate = floor
+                # VBV strop může zůstat na targetu i když REMB dočasně snížil tok.
+                codec.bit_rate = max(floor, min(target, int(getattr(encoder, "_forced_bitrate", target))))
             except Exception:
                 pass
 
@@ -541,13 +990,37 @@ def _target_fps(value: str | None) -> float:
 
 
 def _target_bitrate_bps(value: str | None) -> int | None:
+    """Explicitní Mb/s z UI; None = spočítat z RustDesk base_bitrate × quality."""
     text = str(value or "auto")
     if text in ("auto", ""):
         return None
     try:
-        return max(1_000_000, int(float(text) * 1_000_000))
+        return max(
+            MIN_ENCODER_BITRATE_BPS,
+            min(MAX_ENCODER_BITRATE_BPS, int(float(text) * 1_000_000)),
+        )
     except ValueError:
         return None
+
+
+def _session_bitrate_bps(
+    prefs: dict | None,
+    width: int,
+    height: int,
+) -> tuple[int, str, bool]:
+    """(bps, quality, allow_hw) z prefs — RD vzorec nebo ruční Mb/s."""
+    prefs = prefs or {}
+    quality = normalize_quality(str(prefs.get("quality") or "best"))
+    codec = str(prefs.get("codec") or "auto").lower()
+    # RustDesk default = HW. SW jen při explicitním "h264" (software).
+    allow_hw = codec not in ("h264", "h264_sw", "software", "sw", "libx264")
+    manual = _target_bitrate_bps(prefs.get("bitrate"))
+    if manual is not None:
+        return manual, quality, allow_hw
+    w = width if width > 0 else AUTO_MAX_WIDTH
+    h = height if height > 0 else int(w * 9 / 16)
+    bps = calc_bitrate_bps(w, h, quality, h264=True, allow_hw=allow_hw)
+    return bps, quality, allow_hw
 
 
 class DesktopVideoTrack(VideoStreamTrack):
@@ -1585,8 +2058,14 @@ class StreamRuntime:
                         fps=_target_fps(prefs.get("fps")),
                     )
                     track.start()
-                    target_bps = (
-                        _target_bitrate_bps(prefs.get("bitrate")) or DEFAULT_BITRATE_BPS
+                    fw0, fh0 = track.frame_size
+                    target_bps, quality, allow_hw = _session_bitrate_bps(
+                        prefs, fw0 or AUTO_MAX_WIDTH, fh0 or int(AUTO_MAX_WIDTH * 9 / 16)
+                    )
+                    stream_log.event(
+                        "qos_session",
+                        f"q={quality} hw={allow_hw} "
+                        f"br={target_bps // 1000}kb/s {fw0}x{fh0}",
                     )
                     pc = RTCPeerConnection()
                     host_replies: list[dict] = []
@@ -1622,10 +2101,11 @@ class StreamRuntime:
                         "input_channel": None,
                         "clip_task": None,
                     }
-                    clip_task = asyncio.create_task(
-                        self._host_clipboard_loop(sender_id)
-                    )
-                    self._senders[sender_id]["clip_task"] = clip_task
+                    if stream_control.VIBE_CLIPBOARD_ENABLED:
+                        clip_task = asyncio.create_task(
+                            self._host_clipboard_loop(sender_id)
+                        )
+                        self._senders[sender_id]["clip_task"] = clip_task
                     pc.addTrack(track)
                     _prefer_codec(pc, prefs.get("codec"))
                     await pc.setRemoteDescription(
@@ -1651,16 +2131,36 @@ class StreamRuntime:
                     )
                     stream_log.event(
                         "host_answer",
-                        f"{capture} {fw}x{fh} fps={prefs.get('fps')}",
+                        f"{capture} {fw}x{fh} fps={prefs.get('fps')} q={quality}",
                     )
+                    # Po skutečné velikosti snímku přepočítej RD bitrate (auto).
+                    if _target_bitrate_bps(prefs.get("bitrate")) is None and fw > 0 and fh > 0:
+                        target_bps, quality, allow_hw = _session_bitrate_bps(
+                            prefs, fw, fh
+                        )
 
-                    async def _hold_bitrate(peer=pc, bps=target_bps):
+                    session_t0 = time.monotonic()
+
+                    async def _hold_bitrate(
+                        peer=pc,
+                        bps=target_bps,
+                        q=quality,
+                        hw=allow_hw,
+                        t0=session_t0,
+                    ):
                         while peer.connectionState not in (
                             "closed",
                             "failed",
                             "disconnected",
                         ):
-                            _force_sender_bitrate(peer, bps, track._fps)
+                            _force_sender_bitrate(
+                                peer,
+                                bps,
+                                track._fps,
+                                quality=q,
+                                allow_hw=hw,
+                                session_started=t0,
+                            )
                             await asyncio.sleep(0.5)
 
                     asyncio.create_task(_hold_bitrate())
@@ -1797,7 +2297,10 @@ class StreamRuntime:
                 except Exception as error:
                     if on_status is not None:
                         on_status(f"Soubor: {error}")
-            elif kind in ("clip_img_meta", "clip_img_chunk", "clip_img_done"):
+            elif (
+                stream_control.VIBE_CLIPBOARD_ENABLED
+                and kind in ("clip_img_meta", "clip_img_chunk", "clip_img_done")
+            ):
                 try:
                     reply = stream_control.handle_clip_image_message(msg)
                     if reply is not None and channel.readyState == "open":

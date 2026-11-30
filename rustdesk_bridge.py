@@ -1,0 +1,516 @@
+"""Spouštění / instalace / zavírání RustDesk z Vibe.
+
+Na KAŽDÉM PC má Vibe umět:
+  • tiše nainstalovat RD + službu (start se systémem)
+  • nastavit společné permanentní heslo
+  • přečíst lokální RD ID
+  • spustit --connect / zavřít session
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+GITHUB_API = "https://api.github.com/repos/rustdesk/rustdesk/releases/latest"
+USER_AGENT = "Vibe-RustDesk-Setup/1.0"
+
+
+def find_rustdesk() -> Path | None:
+    """Najdi rustdesk.exe / RustDesk.app binary."""
+    which = shutil.which("rustdesk") or shutil.which("RustDesk")
+    if which:
+        return Path(which)
+
+    candidates: list[Path] = []
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA", "")
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        candidates.extend(
+            [
+                Path(pf) / "RustDesk" / "rustdesk.exe",
+                Path(pf86) / "RustDesk" / "rustdesk.exe",
+                Path(local) / "Programs" / "RustDesk" / "rustdesk.exe",
+                Path(local) / "RustDesk" / "rustdesk.exe",
+            ]
+        )
+    elif sys.platform == "darwin":
+        candidates.extend(
+            [
+                Path("/Applications/RustDesk.app/Contents/MacOS/RustDesk"),
+                Path("/Applications/RustDesk.app/Contents/MacOS/rustdesk"),
+                Path.home()
+                / "Applications"
+                / "RustDesk.app"
+                / "Contents"
+                / "MacOS"
+                / "RustDesk",
+            ]
+        )
+    else:
+        candidates.extend(
+            [
+                Path("/usr/bin/rustdesk"),
+                Path("/usr/local/bin/rustdesk"),
+                Path.home() / ".local" / "bin" / "rustdesk",
+            ]
+        )
+
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def rustdesk_installed() -> bool:
+    return find_rustdesk() is not None
+
+
+def cache_dir() -> Path:
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir())
+    else:
+        base = Path.home() / "Library" / "Caches" if sys.platform == "darwin" else Path.home() / ".cache"
+    path = base / "Vibe" / "rustdesk"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def local_ipv4() -> str:
+    """Nejlepší odhad LAN IP (ne 127.0.0.1)."""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("8.8.8.8", 80))
+            ip = sock.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+        finally:
+            sock.close()
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127."):
+                return ip
+    except OSError:
+        pass
+    return ""
+
+
+def _http_json(url: str) -> dict:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _download(url: str, dest: Path) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=180) as resp, dest.open("wb") as out:
+        shutil.copyfileobj(resp, out)
+    return dest
+
+
+def _pick_asset(assets: list[dict]) -> tuple[str, str]:
+    """Vrátí (name, browser_download_url) pro aktuální OS."""
+    names = [(str(a.get("name") or ""), str(a.get("browser_download_url") or "")) for a in assets]
+    names = [(n, u) for n, u in names if n and u]
+    if sys.platform == "win32":
+        for n, u in names:
+            low = n.lower()
+            if low.endswith(".exe") and "x86_64" in low and "inline" not in low:
+                return n, u
+        for n, u in names:
+            if n.lower().endswith(".exe"):
+                return n, u
+    elif sys.platform == "darwin":
+        machine = os.uname().machine.lower() if hasattr(os, "uname") else ""
+        prefer = "aarch64" if machine in ("arm64", "aarch64") else "x86_64"
+        for n, u in names:
+            low = n.lower()
+            if low.endswith(".dmg") and prefer in low:
+                return n, u
+        for n, u in names:
+            if n.lower().endswith(".dmg"):
+                return n, u
+    raise FileNotFoundError("V GitHub release chybí instalátor RustDesku pro tento OS.")
+
+
+def download_installer() -> Path:
+    """Stáhni oficiální RD instalátor do cache (nebo vrať existující)."""
+    try:
+        data = _http_json(GITHUB_API)
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+        raise RuntimeError(f"Nelze stáhnout info o RustDesku: {error}") from error
+    assets = data.get("assets") or []
+    if not isinstance(assets, list):
+        raise RuntimeError("Neplatná odpověď GitHub releases.")
+    name, url = _pick_asset(assets)
+    dest = cache_dir() / name
+    # Znovu stáhni, pokud je soubor podezřele malý / chybí.
+    if dest.is_file() and dest.stat().st_size > 1_000_000:
+        return dest
+    try:
+        return _download(url, dest)
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        raise RuntimeError(f"Stahování RustDesku selhalo: {error}") from error
+
+
+def _run(cmd: list[str], *, timeout: float = 120, check: bool = False) -> subprocess.CompletedProcess:
+    kwargs: dict = {
+        "capture_output": True,
+        "text": True,
+        "timeout": timeout,
+        "check": check,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.run(cmd, **kwargs)
+
+
+def _elevated_win(exe: str, args: str | list[str], *, wait: bool = True) -> None:
+    """UAC elevation přes PowerShell Start-Process -Verb RunAs."""
+
+    def _q(value: str) -> str:
+        return "'" + value.replace("'", "''") + "'"
+
+    if isinstance(args, str):
+        arg_list = args
+        arg_ps = _q(arg_list)
+    else:
+        parts = ", ".join(_q(a) for a in args)
+        arg_ps = f"@({parts})"
+    ps = (
+        f"Start-Process -FilePath {_q(exe)} -ArgumentList {arg_ps} "
+        f"-Verb RunAs" + (" -Wait" if wait else "")
+    )
+    result = _run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+        timeout=600,
+    )
+    if result.returncode != 0:
+        err = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(err or "UAC / elevated příkaz selhal (zrušeno?).")
+
+
+def _elevated_mac(shell_cmd: str) -> None:
+    """Admin přes osascript."""
+    # Escapování pro AppleScript string v double quotes.
+    escaped = (
+        shell_cmd.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", " ")
+    )
+    script = f'do shell script "{escaped}" with administrator privileges'
+    result = _run(["osascript", "-e", script], timeout=600)
+    if result.returncode != 0:
+        err = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(err or "Admin oprávnění zamítnuto.")
+
+
+def _wait_for_binary(timeout: float = 90.0) -> Path:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        found = find_rustdesk()
+        if found is not None:
+            return found
+        time.sleep(1.0)
+    raise FileNotFoundError("RustDesk se po instalaci nenašel.")
+
+
+def ensure_installed(progress: callable | None = None) -> Path:
+    """Nainstaluj RD pokud chybí. Vrací cestu k binárce."""
+    existing = find_rustdesk()
+    if existing is not None:
+        return existing
+
+    def _p(msg: str) -> None:
+        if progress:
+            progress(msg)
+
+    _p("Stahuji RustDesk…")
+    installer = download_installer()
+    _p("Instaluji RustDesk (admin)…")
+
+    if sys.platform == "win32":
+        # --silent-install je argument samotného portable/setup exe.
+        _elevated_win(str(installer), ["--silent-install", "printer=0"], wait=True)
+        return _wait_for_binary()
+
+    if sys.platform == "darwin":
+        mount = cache_dir() / "dmg_mount"
+        mount.mkdir(parents=True, exist_ok=True)
+        # detach staré
+        _run(["hdiutil", "detach", str(mount)], timeout=30)
+        attach = _run(
+            ["hdiutil", "attach", str(installer), "-mountpoint", str(mount), "-nobrowse"],
+            timeout=120,
+        )
+        if attach.returncode != 0:
+            raise RuntimeError((attach.stderr or attach.stdout or "hdiutil attach selhal").strip())
+        try:
+            apps = list(mount.glob("*.app"))
+            if not apps:
+                raise FileNotFoundError("V DMG chybí RustDesk.app")
+            src = apps[0]
+            dest = "/Applications/RustDesk.app"
+            _elevated_mac(f'rm -rf "{dest}"; cp -R "{src}" "{dest}"')
+        finally:
+            _run(["hdiutil", "detach", str(mount)], timeout=30)
+        return _wait_for_binary()
+
+    raise RuntimeError("Silent instalace RustDesku je zatím jen Windows a Mac.")
+
+
+def ensure_service(exe: Path | None = None, progress: callable | None = None) -> None:
+    exe = exe or find_rustdesk()
+    if exe is None:
+        raise FileNotFoundError("RustDesk není nainstalovaný.")
+    if progress:
+        progress("Instaluji službu RustDesk…")
+    if sys.platform == "win32":
+        _elevated_win(str(exe), ["--install-service"], wait=True)
+        # Best-effort start
+        _run(["sc", "start", "Rustdesk"], timeout=30)
+        return
+    if sys.platform == "darwin":
+        _elevated_mac(f'"{exe}" --install-service')
+        return
+    raise RuntimeError("Služba RD: jen Windows a Mac.")
+
+
+def set_permanent_password(password: str, exe: Path | None = None) -> None:
+    password = str(password or "")
+    if not password:
+        raise ValueError("Chybí společné RD heslo.")
+    exe = exe or find_rustdesk()
+    if exe is None:
+        raise FileNotFoundError("RustDesk není nainstalovaný.")
+    if sys.platform == "win32":
+        _elevated_win(str(exe), ["--password", password], wait=True)
+        return
+    if sys.platform == "darwin":
+        # shell escape for password
+        import shlex
+
+        _elevated_mac(f"{shlex.quote(str(exe))} --password {shlex.quote(password)}")
+        return
+    raise RuntimeError("Nastavení hesla RD: jen Windows a Mac.")
+
+
+def get_id(exe: Path | None = None, *, retries: int = 8) -> str:
+    exe = exe or find_rustdesk()
+    if exe is None:
+        raise FileNotFoundError("RustDesk není nainstalovaný.")
+    last = ""
+    for _ in range(max(1, retries)):
+        result = _run([str(exe), "--get-id"], timeout=20)
+        text = (result.stdout or "").strip() or (result.stderr or "").strip()
+        # Vezmi poslední neprázdný řádek (někdy toast/noise).
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if lines:
+            candidate = lines[-1]
+            # ID bývá číselné nebo alfanumerické bez mezer.
+            if " " not in candidate and len(candidate) >= 6:
+                return candidate
+            last = candidate
+        time.sleep(1.0)
+    if last:
+        return last
+    raise RuntimeError("Nepodařilo se přečíst RustDesk ID (služba ještě neběží?).")
+
+
+def prepare_host(
+    password: str,
+    progress: callable | None = None,
+) -> dict:
+    """Silent setup: install + service + password + get-id."""
+    password = str(password or "").strip()
+    if not password:
+        return {"ok": False, "id": "", "message": "Nejdřív vyplň společné RD heslo."}
+    try:
+        exe = ensure_installed(progress=progress)
+        ensure_service(exe, progress=progress)
+        if progress:
+            progress("Nastavuji heslo…")
+        set_permanent_password(password, exe)
+        if progress:
+            progress("Čtu RustDesk ID…")
+        # Po instalaci služby chvíli počkej na IPC.
+        time.sleep(2.0)
+        rd_id = get_id(exe)
+        return {
+            "ok": True,
+            "id": rd_id,
+            "host": local_ipv4(),
+            "message": f"Hotovo · ID {rd_id}",
+        }
+    except Exception as error:
+        return {"ok": False, "id": "", "host": local_ipv4(), "message": str(error)}
+
+
+def connect(
+    peer_id: str,
+    password: str = "",
+    *,
+    relay: bool = False,
+) -> subprocess.Popen:
+    """Spusť RustDesk klient na vzdálené ID. Vyžaduje nainstalovaný RD."""
+    peer_id = str(peer_id or "").strip()
+    if not peer_id:
+        raise ValueError("Chybí RustDesk ID")
+    exe = find_rustdesk()
+    if exe is None:
+        raise FileNotFoundError(
+            "RustDesk není nainstalovaný na tomto PC. "
+            "Ve Vibe → Nastavení → Připravit tento PC."
+        )
+
+    password = str(password or "")
+    cmd = [str(exe), "--connect", peer_id]
+    if password:
+        cmd.extend(["--password", password])
+    if relay:
+        cmd.append("--relay")
+    kwargs: dict = {
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "start_new_session": True,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.Popen(cmd, **kwargs)
+
+
+def _stop_proc(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    except Exception:
+        pass
+
+
+def _close_windows_mac(peer_id: str) -> bool:
+    """Zavři RD okno session (Cmd+W / podle názvu)."""
+    peer_id = peer_id.strip()
+    script = f'''
+    tell application "System Events"
+      if not (exists process "RustDesk") then return false
+      tell process "RustDesk"
+        set frontmost to true
+        set closedOne to false
+        repeat with w in (every window)
+          try
+            set n to name of w as text
+            if n contains "{peer_id}" then
+              perform action "AXPress" of (first button whose subrole is "AXCloseButton") of w
+              set closedOne to true
+            end if
+          end try
+        end repeat
+        if closedOne then return true
+        keystroke "w" using command down
+        return true
+      end tell
+    end tell
+    '''
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", script],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
+def _close_windows_win(peer_id: str) -> bool:
+    """Zavři HWND, jejichž titulek obsahuje peer ID (session okno)."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    WM_CLOSE = 0x0010
+    peer = peer_id.strip().lower()
+    found = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+    def enum_proc(hwnd, _lparam):  # type: ignore[no-untyped-def]
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value or ""
+        low = title.lower()
+        if "rustdesk" not in low and peer not in low:
+            return True
+        if peer and peer in low:
+            found.append(hwnd)
+        elif "rustdesk" in low and ("-" in title or "—" in title or len(title) > 20):
+            found.append(hwnd)
+        return True
+
+    user32.EnumWindows(enum_proc, 0)
+    for hwnd in found:
+        user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+    return bool(found)
+
+
+def disconnect(proc: subprocess.Popen | None = None, peer_id: str = "") -> None:
+    """Ukonči session: nejdřív PID, pak zavři RD okno s daným ID."""
+    _stop_proc(proc)
+    peer_id = str(peer_id or "").strip()
+    if not peer_id:
+        return
+    time.sleep(0.05)
+    if sys.platform == "darwin":
+        _close_windows_mac(peer_id)
+    elif sys.platform == "win32":
+        _close_windows_win(peer_id)
+    else:
+        try:
+            subprocess.run(
+                ["wmctrl", "-c", peer_id],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+
+def device_uses_rustdesk(device: dict | None) -> bool:
+    if not isinstance(device, dict):
+        return False
+    backend = str(device.get("stream") or device.get("backend") or "auto").lower()
+    rd_id = str(device.get("rustdesk_id") or "").strip()
+    if backend in ("rustdesk", "rd"):
+        return bool(rd_id)
+    if backend in ("webrtc", "vibe", "own"):
+        return False
+    return bool(rd_id)

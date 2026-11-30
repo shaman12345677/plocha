@@ -75,6 +75,39 @@ def _bootstrap_windows_qt():
         return
     import os
 
+    # PyInstaller portable: Qt je uvnitř _internal, ne ve venv Layout.
+    if getattr(sys, "frozen", False):
+        base = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+        candidates = [
+            base / "PyQt6" / "Qt6",
+            Path(sys.executable).resolve().parent / "_internal" / "PyQt6" / "Qt6",
+            Path(sys.executable).resolve().parent / "PyQt6" / "Qt6",
+        ]
+        root = next(
+            (
+                cand
+                for cand in candidates
+                if (cand / "plugins" / "platforms" / "qwindows.dll").is_file()
+            ),
+            None,
+        )
+        if root is None:
+            os.environ.setdefault(
+                "QT_PLUGIN_PATH",
+                str(base / "PyQt6" / "Qt6" / "plugins"),
+            )
+            return
+        os.environ["QT_PLUGIN_PATH"] = str(root / "plugins")
+        os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = str(root / "plugins" / "platforms")
+        os.environ["PATH"] = str(root / "bin") + os.pathsep + os.environ.get("PATH", "")
+        try:
+            _try_load_qwindows(root / "plugins" / "platforms")
+        except OSError as error:
+            print(f"Qt (portable): {error}")
+            print(f"Hledáno: {root}")
+            raise SystemExit(1) from error
+        return
+
     candidates = [
         Path(sys.prefix) / "Lib" / "site-packages" / "PyQt6" / "Qt6",
         Path(sys.prefix) / "lib" / "site-packages" / "PyQt6" / "Qt6",
@@ -136,6 +169,21 @@ def _bootstrap_windows_qt():
 
 _bootstrap_windows_qt()
 
+
+def _app_dir() -> Path:
+    """Složka s daty app (zdroj nebo PyInstaller _MEIPASS / vedle exe)."""
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass)
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def _resource_path(*parts: str) -> Path:
+    return _app_dir().joinpath(*parts)
+
+
 from PyQt6.QtCore import (
     QEasingCurve,
     QEvent,
@@ -151,6 +199,7 @@ from PyQt6.QtCore import (
 
 import input_sync
 import monitors
+import rustdesk_bridge
 import stream_control
 import stream_rtc
 from PyQt6.QtGui import (
@@ -181,6 +230,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QMenu,
     QPushButton,
+    QScrollArea,
     QSizeGrip,
     QSizePolicy,
     QSlider,
@@ -206,18 +256,24 @@ STREAM_FPS = (
     ("120", "120 fps"),
 )
 STREAM_CODECS = (
-    ("auto", "Auto"),
-    ("h264", "H.264"),
+    ("auto", "Auto (H.264 HW jako RustDesk)"),
+    ("h264_hw", "H.264 HW (NVENC / VideoToolbox)"),
+    ("h264", "H.264 software (libx264)"),
     ("vp8", "VP8"),
     ("vp9", "VP9"),
     ("av1", "AV1"),
 )
+STREAM_QUALITY = (
+    ("best", "Nejlepší ostrost (výchozí)"),
+    ("balanced", "Vyvážená"),
+    ("speed", "Rychlost / nízká latence"),
+)
 STREAM_BITRATES = (
-    ("auto", "Auto (25 Mb/s)"),
+    ("auto", "Auto (podle rozlišení)"),
+    ("4", "4 Mb/s"),
+    ("8", "8 Mb/s"),
+    ("12", "12 Mb/s"),
     ("15", "15 Mb/s"),
-    ("25", "25 Mb/s"),
-    ("40", "40 Mb/s"),
-    ("60", "60 Mb/s"),
 )
 STREAM_CURSOR = (
     ("auto", "Auto"),
@@ -234,7 +290,10 @@ INPUT_FX_STYLES = (
     ("none", "Žádný"),
 )
 
-SETTINGS_PATH = Path(__file__).with_name("settings.json")
+SETTINGS_PATH = _resource_path("settings.json")
+# U portable buildu drž settings vedle exe (zapisovatelné), ne v _internal.
+if getattr(sys, "frozen", False):
+    SETTINGS_PATH = Path(sys.executable).resolve().parent / "settings.json"
 
 ACCENTS = ("#7AA2FF", "#3DDC97", "#C084FC", "#F0A202", "#F07178")
 
@@ -277,6 +336,8 @@ def load_settings() -> dict:
         "input_fx": bool(data["input_fx"]) if "input_fx" in data else True,
         "show_cursor": bool(data["show_cursor"]) if "show_cursor" in data else True,
         "input_fx_style": str(data.get("input_fx_style") or "flash"),
+        "rustdesk_host_password": str(data.get("rustdesk_host_password") or ""),
+        "rustdesk_local_id": str(data.get("rustdesk_local_id") or ""),
     }
     if settings["accent"] not in ACCENTS:
         settings["accent"] = ACCENTS[0]
@@ -763,7 +824,7 @@ class MonitorArt(QWidget):
     def __init__(self):
         super().__init__()
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        source = QPixmap(str(Path(__file__).with_name("monitor.png")))
+        source = QPixmap(str(_resource_path("monitor.png")))
         if source.isNull():
             self._pixmap = QPixmap()
             self.setFixedSize(96, 36)
@@ -861,6 +922,9 @@ class PreviewStage(QWidget):
 
 class _InputSyncBridge(QObject):
     active = pyqtSignal(str, int)
+    rd = pyqtSignal(object)
+    prepare_status = pyqtSignal(str)
+    prepare_done = pyqtSignal(object)
 
 
 class _StreamBridge(QObject):
@@ -889,6 +953,7 @@ class StreamWindow(QWidget):
         self._resolution = "auto"
         self._fps = "auto"
         self._codec = "auto"
+        self._quality = "best"
         self._bitrate = "auto"
         self._cursor = "auto"
         self._audio = True
@@ -897,6 +962,7 @@ class StreamWindow(QWidget):
         self._auto_mode = True
         self._always_on_top = True
         self._viewer_id: str | None = None
+        self._rd_proc = None
         self._stream_status = "Čeká na stream"
         self._frame_size = (0, 0)
         self._frame_ticks = 0
@@ -923,9 +989,11 @@ class StreamWindow(QWidget):
         self._mm_timer = QTimer(self)
         self._mm_timer.setInterval(8)  # ~125 Hz max, jen poslední pozice
         self._mm_timer.timeout.connect(self._flush_pending_mm)
-        clip = QGuiApplication.clipboard()
-        if clip is not None:
-            clip.dataChanged.connect(self._on_clipboard_changed)
+        # Schránku řeší RustDesk — Vibe sync jen když je explicitně zapnutý.
+        if stream_control.VIBE_CLIPBOARD_ENABLED:
+            clip = QGuiApplication.clipboard()
+            if clip is not None:
+                clip.dataChanged.connect(self._on_clipboard_changed)
 
         self.setWindowTitle(device.get("name") or f"PC{pc_index + 1}")
         self.setObjectName("streamWindow")
@@ -1077,8 +1145,11 @@ class StreamWindow(QWidget):
         self._codec_group = self._add_choice_menu(
             "Přenos obrazu", STREAM_CODECS, "codec", self._set_codec
         )
+        self._quality_group = self._add_choice_menu(
+            "Kvalita obrazu", STREAM_QUALITY, "quality", self._set_quality
+        )
         self._bitrate_group = self._add_choice_menu(
-            "Datový tok HW videa", STREAM_BITRATES, "bitrate", self._set_bitrate
+            "Datový tok (strop)", STREAM_BITRATES, "bitrate", self._set_bitrate
         )
         self._cursor_group = self._add_choice_menu(
             "Velikost kurzoru v PIP", STREAM_CURSOR, "cursor", self._set_cursor
@@ -1121,6 +1192,7 @@ class StreamWindow(QWidget):
             (self._resolution_group, "resolution"),
             (self._fps_group, "fps"),
             (self._codec_group, "codec"),
+            (self._quality_group, "quality"),
             (self._bitrate_group, "bitrate"),
             (self._cursor_group, "cursor"),
         ):
@@ -1132,6 +1204,7 @@ class StreamWindow(QWidget):
         self._resolution = "auto"
         self._fps = "auto"
         self._codec = "auto"
+        self._quality = "best"
         self._bitrate = "auto"
         self._cursor = "auto"
         self._auto_mode = True
@@ -1158,6 +1231,12 @@ class StreamWindow(QWidget):
 
     def _set_codec(self, value: str):
         self._codec = value
+        self._mark_manual()
+        self._refresh_stats()
+        self._reconnect_stream()
+
+    def _set_quality(self, value: str):
+        self._quality = value
         self._mark_manual()
         self._refresh_stats()
         self._reconnect_stream()
@@ -1228,17 +1307,39 @@ class StreamWindow(QWidget):
             "resolution": self._resolution,
             "fps": self._fps,
             "codec": self._codec,
+            "quality": self._quality,
             "bitrate": self._bitrate,
         }
 
     def _start_stream(self):
+        self._stop_stream()
+        # RustDesk: když je u zařízení ID, spustí se RD (kvalita jako RD).
+        if rustdesk_bridge.device_uses_rustdesk(self._device):
+            rd_id = str(self._device.get("rustdesk_id") or "").strip()
+            rd_pw = str(self._device.get("rustdesk_password") or "").strip()
+            if not rd_pw:
+                rd_pw = str(
+                    self._owner.settings.get("rustdesk_host_password") or ""
+                ).strip()
+            self._stream_status = "Spouštím RustDesk…"
+            self._refresh_placeholder()
+            self._refresh_stats()
+            try:
+                self._rd_proc = rustdesk_bridge.connect(rd_id, rd_pw)
+                self._stream_status = f"RustDesk · {rd_id}"
+                self._refresh_placeholder()
+                self._refresh_stats()
+            except Exception as error:
+                self._stream_status = f"RustDesk: {error}"
+                self._refresh_stats()
+            return
+
         host = str(self._device.get("host") or "").strip()
         if not host:
-            self._stream_status = "Chybí adresa"
+            self._stream_status = "Chybí adresa nebo RustDesk ID"
             self._refresh_placeholder()
             self._refresh_stats()
             return
-        self._stop_stream()
         self._stream_status = "Připojování…"
         self._refresh_placeholder()
         self._refresh_stats()
@@ -1254,7 +1355,8 @@ class StreamWindow(QWidget):
                 lambda msg: self._bridge.control.emit(msg),
             )
             self._last_clip_fp = ""
-            self._clip_timer.start()
+            if stream_control.VIBE_CLIPBOARD_ENABLED:
+                self._clip_timer.start()
         except Exception as error:
             self._stream_status = f"Chyba: {error}"
             self._refresh_stats()
@@ -1270,6 +1372,8 @@ class StreamWindow(QWidget):
                 stream_rtc.get_runtime().hangup(viewer_id)
             except Exception:
                 pass
+        # RD okno necháme uživateli zavřít — jen uvolníme handle procesu.
+        self._rd_proc = None
         self._stage.clear_frame()
         self._frame_size = (0, 0)
         self._fps_shown = 0.0
@@ -1502,10 +1606,14 @@ class StreamWindow(QWidget):
             self._mm_timer.start()
 
     def _on_clipboard_changed(self):
+        if not stream_control.VIBE_CLIPBOARD_ENABLED:
+            return
         if self._viewer_id and self._clip_timer.isActive():
             self._poll_clipboard()
 
     def _poll_clipboard(self):
+        if not stream_control.VIBE_CLIPBOARD_ENABLED:
+            return
         if not self._viewer_id or self._ignore_clip:
             return
         if stream_control.clipboard_echo_suppressed():
@@ -1522,6 +1630,8 @@ class StreamWindow(QWidget):
         self._push_clipboard_snapshot(snap, seq=self._clip_seq)
 
     def _push_clipboard_snapshot(self, snap: dict, *, seq: int | None = None):
+        if not stream_control.VIBE_CLIPBOARD_ENABLED:
+            return
         kind = str(snap.get("kind") or "")
         if kind == "text":
             text = str(snap.get("text") or "")
@@ -1562,6 +1672,8 @@ class StreamWindow(QWidget):
         if not isinstance(msg, dict):
             return
         kind = str(msg.get("t") or "")
+        if kind in ("clip", "clip_img_done") and not stream_control.VIBE_CLIPBOARD_ENABLED:
+            return
         if kind == "clip":
             text = str(msg.get("text") or "")
             self._ignore_clip = True
@@ -1590,6 +1702,8 @@ class StreamWindow(QWidget):
                 name = path.replace("\\", "/").rstrip("/").split("/")[-1]
                 purpose = str(msg.get("purpose") or "drop")
                 if purpose == "clipboard":
+                    if not stream_control.VIBE_CLIPBOARD_ENABLED:
+                        return
                     self._ignore_clip = True
                     try:
                         snap = stream_control.read_clipboard_snapshot()
@@ -2209,7 +2323,7 @@ class SettingsWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
         self.setStyleSheet("QWidget { background: transparent; color: white; }")
-        self.setFixedSize(640, 520)
+        self.setFixedSize(660, 620)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 14, 18, 16)
@@ -2291,7 +2405,7 @@ class SettingsWindow(QWidget):
         layout.addWidget(self._section("POČÍTAČE"))
 
         self._this_pc = self._combo()
-        layout.addLayout(self._form_row("Tento počítač", self._this_pc))
+        layout.addWidget(self._form_row("Tento počítač", self._this_pc))
         for index in range(3):
             if index == 2:
                 self._third = QCheckBox("Třetí počítač")
@@ -2306,8 +2420,8 @@ class SettingsWindow(QWidget):
             box.currentIndexChanged.connect(lambda _i, slot=index: self._claim_input(slot))
             self._name_fields.append(name)
             self._input_boxes.append(box)
-            layout.addLayout(self._form_row(f"Název PC{index + 1}", name))
-            layout.addLayout(self._form_row(f"PC{index + 1} je na vstupu monitoru", box))
+            layout.addWidget(self._form_row(f"Název PC{index + 1}", name))
+            layout.addWidget(self._form_row(f"PC{index + 1} je na vstupu monitoru", box))
         layout.addStretch(1)
         return page
 
@@ -2334,7 +2448,7 @@ class SettingsWindow(QWidget):
         layout.addLayout(slider_row)
         self._style_slider()
         layout.addWidget(self._section("PORTY"))
-        layout.addLayout(self._form_row("Aktivní vstup", self._color_choice("active")))
+        layout.addWidget(self._form_row("Aktivní vstup", self._color_choice("active")))
         layout.addWidget(self._plain_label("Průhlednost"))
         alpha_row = QHBoxLayout()
         self._color_alpha = QSlider(Qt.Orientation.Horizontal)
@@ -2351,23 +2465,108 @@ class SettingsWindow(QWidget):
         layout.addStretch(1)
         return page
 
+    def _scroll_page(self, content: QWidget) -> QScrollArea:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet(
+            """
+            QScrollArea { background: transparent; border: none; }
+            QScrollBar:vertical {
+                background: transparent;
+                width: 8px;
+                margin: 0;
+            }
+            QScrollBar::handle:vertical {
+                background: rgba(255,255,255,90);
+                border-radius: 4px;
+                min-height: 24px;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+            """
+        )
+        content.setStyleSheet("background: transparent;")
+        scroll.setWidget(content)
+        return scroll
+
     def _build_pip_page(self) -> QWidget:
-        page = QWidget()
-        page.setStyleSheet("background: transparent;")
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(8, 8, 8, 0)
-        layout.setSpacing(10)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(8, 4, 12, 12)
+        layout.setSpacing(8)
+        layout.addWidget(self._section("RUSTDESK HOST"))
+        hint = QLabel(
+            "Společné heslo → Připravit tento PC (silent RD + služba). "
+            "ID/heslo se pošlou po LAN. Win: UAC · Mac: Accessibility."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet(
+            "color: rgba(255,255,255,180); font-size: 11px; background: transparent;"
+        )
+        layout.addWidget(hint)
+        self._rd_host_password = self._field()
+        self._rd_host_password.setPlaceholderText("společné RD heslo")
+        self._rd_host_password.setEchoMode(QLineEdit.EchoMode.Password)
+        layout.addWidget(self._form_row("Společné heslo", self._rd_host_password))
+        self._rd_local_id = self._field()
+        self._rd_local_id.setPlaceholderText("lokální RustDesk ID")
+        self._rd_local_id.setReadOnly(True)
+        layout.addWidget(self._form_row("Lokální ID", self._rd_local_id))
+        self._rd_prepare_btn = QPushButton("Připravit tento PC")
+        self._rd_prepare_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._rd_prepare_btn.setFixedHeight(32)
+        self._rd_prepare_btn.setStyleSheet(
+            """
+            QPushButton {
+                color: #3a3550;
+                background: rgba(255, 255, 255, 220);
+                border: none;
+                border-radius: 8px;
+                font-size: 13px;
+                font-weight: 600;
+            }
+            QPushButton:hover { background: white; }
+            QPushButton:disabled { color: rgba(80,80,90,160); background: rgba(255,255,255,120); }
+            """
+        )
+        self._rd_prepare_btn.clicked.connect(self._prepare_rustdesk_host)
+        layout.addWidget(self._rd_prepare_btn)
+        self._rd_prepare_status = QLabel("")
+        self._rd_prepare_status.setWordWrap(True)
+        self._rd_prepare_status.setStyleSheet(
+            "color: rgba(255,255,255,200); font-size: 12px; background: transparent;"
+        )
+        layout.addWidget(self._rd_prepare_status)
+
         layout.addWidget(self._section("STREAM"))
+        peer_hint = QLabel("Doplní se z LAN; ruční úprava je možná.")
+        peer_hint.setWordWrap(True)
+        peer_hint.setStyleSheet(
+            "color: rgba(255,255,255,180); font-size: 11px; background: transparent;"
+        )
+        layout.addWidget(peer_hint)
+        self._rd_id_fields: list[QLineEdit] = []
+        self._rd_pw_fields: list[QLineEdit] = []
         for index in range(3):
             field = self._field()
             field.setPlaceholderText("např. 10.0.2.12")
             self._host_fields.append(field)
-            layout.addLayout(self._form_row(f"Adresa PC{index + 1}", field))
+            layout.addWidget(self._form_row(f"Adresa PC{index + 1}", field))
+            rd_id = self._field()
+            rd_id.setPlaceholderText("RustDesk ID")
+            self._rd_id_fields.append(rd_id)
+            layout.addWidget(self._form_row(f"RustDesk ID PC{index + 1}", rd_id))
+            rd_pw = self._field()
+            rd_pw.setPlaceholderText("heslo RD")
+            rd_pw.setEchoMode(QLineEdit.EchoMode.Password)
+            self._rd_pw_fields.append(rd_pw)
+            layout.addWidget(self._form_row(f"RustDesk heslo PC{index + 1}", rd_pw))
         layout.addWidget(self._section("BARVY"))
-        layout.addLayout(self._form_row("Barva PIP", self._color_choice("pip")))
-        layout.addLayout(self._form_row("Vstup u PIP", self._color_choice("pip_input")))
+        layout.addWidget(self._form_row("Barva PIP", self._color_choice("pip")))
+        layout.addWidget(self._form_row("Vstup u PIP", self._color_choice("pip_input")))
         layout.addStretch(1)
-        return page
+        return self._scroll_page(content)
 
     def _build_pointer_page(self) -> QWidget:
         page = QWidget()
@@ -2405,7 +2604,7 @@ class SettingsWindow(QWidget):
         )
         self._preview_fx_btn.clicked.connect(self._preview_input_fx)
         layout.addWidget(self._input_fx)
-        layout.addLayout(self._form_row("Styl efektu", self._input_fx_style))
+        layout.addWidget(self._form_row("Styl efektu", self._input_fx_style))
         layout.addWidget(self._preview_fx_btn)
         layout.addWidget(self._show_cursor)
         hint = QLabel(
@@ -2503,23 +2702,30 @@ class SettingsWindow(QWidget):
         label.setStyleSheet("color: white; font-size: 13px; background: transparent;")
         return label
 
-    def _form_row(self, text: str, widget: QWidget) -> QHBoxLayout:
-        row = QHBoxLayout()
+    def _form_row(self, text: str, widget: QWidget) -> QWidget:
+        """Pevný řádek (ne jen layout) — při málo místa se nepřekrývají pole."""
+        wrap = QWidget()
+        wrap.setStyleSheet("background: transparent;")
+        wrap.setFixedHeight(36)
+        wrap.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        row = QHBoxLayout(wrap)
+        row.setContentsMargins(0, 2, 0, 2)
         row.setSpacing(12)
         label = self._plain_label(text)
-        label.setFixedWidth(230)
+        label.setFixedWidth(168)
         row.addWidget(label)
         row.addWidget(widget, 1)
-        return row
+        return wrap
 
     def _field(self) -> QLineEdit:
         field = QLineEdit()
         field.setFixedHeight(32)
+        field.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         field.setStyleSheet(
             """
             QLineEdit {
                 color: #2c2740;
-                background: white;
+                background: #ffffff;
                 border: none;
                 border-radius: 6px;
                 padding: 4px 10px;
@@ -2654,10 +2860,24 @@ class SettingsWindow(QWidget):
         for index, pc in enumerate(settings["pcs"]):
             self._name_fields[index].setText(pc["name"])
             host = ""
+            rd_id = ""
+            rd_pw = ""
             if index < len(devices) and isinstance(devices[index], dict):
                 host = str(devices[index].get("host") or "")
+                rd_id = str(devices[index].get("rustdesk_id") or "")
+                rd_pw = str(devices[index].get("rustdesk_password") or "")
             self._host_fields[index].setText(host)
+            if index < len(self._rd_id_fields):
+                self._rd_id_fields[index].setText(rd_id)
+            if index < len(self._rd_pw_fields):
+                self._rd_pw_fields[index].setText(rd_pw)
             self._set_pc_enabled(index, index < 2 or self._third.isChecked())
+        if hasattr(self, "_rd_host_password"):
+            self._rd_host_password.setText(str(settings.get("rustdesk_host_password") or ""))
+        if hasattr(self, "_rd_local_id"):
+            self._rd_local_id.setText(str(settings.get("rustdesk_local_id") or ""))
+        if hasattr(self, "_rd_prepare_status"):
+            self._rd_prepare_status.setText("")
         self._slider.blockSignals(True)
         self._slider.setValue(int(self._committed_transparency * 100))
         self._slider.blockSignals(False)
@@ -2719,6 +2939,10 @@ class SettingsWindow(QWidget):
         self._input_boxes[index].setEnabled(enabled)
         if index < len(self._host_fields):
             self._host_fields[index].setEnabled(enabled)
+        if index < len(getattr(self, "_rd_id_fields", [])):
+            self._rd_id_fields[index].setEnabled(enabled)
+        if index < len(getattr(self, "_rd_pw_fields", [])):
+            self._rd_pw_fields[index].setEnabled(enabled)
 
     def _claim_input(self, index: int):
         code = self._input_boxes[index].currentData()
@@ -2729,6 +2953,59 @@ class SettingsWindow(QWidget):
                 box.blockSignals(True)
                 box.setCurrentIndex(0)
                 box.blockSignals(False)
+
+    def _prepare_rustdesk_host(self):
+        password = ""
+        if hasattr(self, "_rd_host_password"):
+            password = self._rd_host_password.text().strip()
+        if not password:
+            self._rd_prepare_status.setText("Nejdřív vyplň společné RD heslo.")
+            return
+        self._rd_prepare_btn.setEnabled(False)
+        self._rd_prepare_status.setText("Připravuji RustDesk…")
+        self._owner.start_rustdesk_prepare(password)
+
+    def set_prepare_status(self, text: str):
+        if hasattr(self, "_rd_prepare_status"):
+            self._rd_prepare_status.setText(str(text or ""))
+
+    def set_prepare_done(self, result: dict):
+        if hasattr(self, "_rd_prepare_btn"):
+            self._rd_prepare_btn.setEnabled(True)
+        ok = bool(result.get("ok"))
+        msg = str(result.get("message") or "")
+        rd_id = str(result.get("id") or "")
+        if hasattr(self, "_rd_prepare_status"):
+            self._rd_prepare_status.setText(msg)
+        if ok and rd_id and hasattr(self, "_rd_local_id"):
+            self._rd_local_id.setText(rd_id)
+        # Doplň heslo do prázdných per-device polí.
+        host_pw = ""
+        if hasattr(self, "_rd_host_password"):
+            host_pw = self._rd_host_password.text().strip()
+        if host_pw:
+            for field in getattr(self, "_rd_pw_fields", []):
+                if not field.text().strip():
+                    field.setText(host_pw)
+
+    def refresh_device_rd_fields(self):
+        """Po LAN sync obnov RD pole bez přepsání celého formuláře."""
+        devices = self._owner.settings.get("devices") or []
+        for index in range(min(3, len(self._rd_id_fields))):
+            if index >= len(devices) or not isinstance(devices[index], dict):
+                continue
+            rd_id = str(devices[index].get("rustdesk_id") or "")
+            rd_pw = str(devices[index].get("rustdesk_password") or "")
+            host = str(devices[index].get("host") or "")
+            if index < len(self._host_fields) and host:
+                self._host_fields[index].setText(host)
+            if rd_id:
+                self._rd_id_fields[index].setText(rd_id)
+            if rd_pw:
+                self._rd_pw_fields[index].setText(rd_pw)
+        local = str(self._owner.settings.get("rustdesk_local_id") or "")
+        if local and hasattr(self, "_rd_local_id"):
+            self._rd_local_id.setText(local)
 
     def _apply(self):
         settings = self._owner.settings
@@ -2750,6 +3027,12 @@ class SettingsWindow(QWidget):
         )
         if not settings["input_fx"]:
             settings["input_fx_style"] = "none"
+        host_pw = ""
+        if hasattr(self, "_rd_host_password"):
+            host_pw = self._rd_host_password.text().strip()[:128]
+        settings["rustdesk_host_password"] = host_pw
+        if hasattr(self, "_rd_local_id"):
+            settings["rustdesk_local_id"] = self._rd_local_id.text().strip()[:64]
         stream_control.set_input_options(
             show_cursor=settings["show_cursor"],
             input_fx=settings["input_fx"],
@@ -2762,15 +3045,34 @@ class SettingsWindow(QWidget):
             if index == 2 and not settings["third_pc"]:
                 continue
             host = self._host_fields[index].text().strip()[:80]
+            rd_id = ""
+            rd_pw = ""
+            if index < len(self._rd_id_fields):
+                rd_id = self._rd_id_fields[index].text().strip()[:64]
+            if index < len(self._rd_pw_fields):
+                rd_pw = self._rd_pw_fields[index].text().strip()[:128]
+            if not rd_pw and host_pw:
+                rd_pw = host_pw
+            entry = {
+                "name": pc["name"],
+                "host": host,
+                "rustdesk_id": rd_id,
+                "rustdesk_password": rd_pw,
+                "online": True,
+            }
+            if rd_id:
+                entry["stream"] = "rustdesk"
+            elif host:
+                entry["stream"] = "webrtc"
             if index < len(devices):
-                devices[index]["name"] = pc["name"]
-                devices[index]["host"] = host
+                devices[index].update(entry)
             else:
-                devices.append({"name": pc["name"], "host": host, "online": True})
+                devices.append(entry)
         save_settings(settings)
         self._owner.rebuild_devices()
         self._owner.apply_theme()
         self._owner._refresh_input_captions()
+        self._owner.announce_rustdesk()
 
     def _close(self):
         self._owner.settings["accent"] = self._committed_accent
@@ -2852,6 +3154,7 @@ class VibeWindow(QWidget):
         self._input_rows: list[InputRow] = []
         self._pip_index: int | None = None
         self._streams: dict[int, StreamWindow] = {}
+        self._rd_procs: dict[int, object] = {}
         self._settings_window: SettingsWindow | None = None
         self._monitor_task: _MonitorTask | None = None
         self._monitors_started = False
@@ -2863,9 +3166,22 @@ class VibeWindow(QWidget):
         self._sync_bridge.active.connect(
             self._on_shared_active, Qt.ConnectionType.QueuedConnection
         )
-        self._input_sync = input_sync.InputSync(
-            lambda token, code: self._sync_bridge.active.emit(token, int(code))
+        self._sync_bridge.rd.connect(
+            self._on_rd_peer, Qt.ConnectionType.QueuedConnection
         )
+        self._sync_bridge.prepare_status.connect(
+            self._on_rd_prepare_status, Qt.ConnectionType.QueuedConnection
+        )
+        self._sync_bridge.prepare_done.connect(
+            self._on_rd_prepare_done, Qt.ConnectionType.QueuedConnection
+        )
+        self._input_sync = input_sync.InputSync(
+            on_active=lambda token, code: self._sync_bridge.active.emit(token, int(code)),
+            on_rd=lambda payload: self._sync_bridge.rd.emit(payload),
+        )
+        self._rd_announce_timer = QTimer(self)
+        self._rd_announce_timer.setInterval(30_000)
+        self._rd_announce_timer.timeout.connect(self.announce_rustdesk)
 
         self.setWindowTitle("")
         self.setWindowFlags(_window_flags())
@@ -2900,6 +3216,8 @@ class VibeWindow(QWidget):
             self._input_sync.start()
         except Exception as error:
             print(f"Input sync: {error}")
+        self._rd_announce_timer.start()
+        QTimer.singleShot(800, self.announce_rustdesk)
 
     def _build_header(self) -> QHBoxLayout:
         header = QHBoxLayout()
@@ -3049,6 +3367,30 @@ class VibeWindow(QWidget):
         device = self._stream_device(index)
         if device is None:
             return
+        # RustDesk režim: jen RD okno, žádný Vibe PIP / WebRTC stream.
+        if rustdesk_bridge.device_uses_rustdesk(device):
+            rd_id = str(device.get("rustdesk_id") or "").strip()
+            rd_pw = str(device.get("rustdesk_password") or "").strip()
+            if not rd_pw:
+                rd_pw = str(self.settings.get("rustdesk_host_password") or "").strip()
+            try:
+                # Předchozí session na stejném slotu zavři.
+                old = self._rd_procs.pop(index, None)
+                if old is not None:
+                    rustdesk_bridge.disconnect(old, rd_id)
+                proc = rustdesk_bridge.connect(rd_id, rd_pw)
+                self._rd_procs[index] = proc
+            except Exception as error:
+                from PyQt6.QtWidgets import QMessageBox
+
+                QMessageBox.warning(
+                    self,
+                    "RustDesk",
+                    str(error),
+                )
+                self._pip_index = None
+                self._paint_roles()
+            return
         existing = self._streams.get(id(device))
         if existing is not None:
             existing.raise_()
@@ -3064,6 +3406,12 @@ class VibeWindow(QWidget):
     def _close_stream(self, index: int):
         device = self._stream_device(index)
         if device is None:
+            return
+        # RustDesk: druhé kliknutí zavře RD session okno.
+        if rustdesk_bridge.device_uses_rustdesk(device) or index in self._rd_procs:
+            rd_id = str((device or {}).get("rustdesk_id") or "").strip()
+            proc = self._rd_procs.pop(index, None)
+            rustdesk_bridge.disconnect(proc, rd_id)
             return
         window = self._streams.get(id(device))
         if window is not None:
@@ -3208,6 +3556,10 @@ class VibeWindow(QWidget):
         if self._settings_window is not None:
             self._settings_window.close()
         try:
+            self._rd_announce_timer.stop()
+        except Exception:
+            pass
+        try:
             self._input_sync.stop()
         except Exception:
             pass
@@ -3216,6 +3568,186 @@ class VibeWindow(QWidget):
         except Exception:
             pass
         super().closeEvent(event)
+
+    def announce_rustdesk(self):
+        """Pošli lokální RD ID + heslo ostatním Vibe na LAN."""
+        settings = self.settings
+        rd_id = str(settings.get("rustdesk_local_id") or "").strip()
+        password = str(settings.get("rustdesk_host_password") or "").strip()
+        if not rd_id:
+            return
+        this_pc = int(settings.get("this_pc") or 0)
+        pcs = settings.get("pcs") or []
+        name = f"PC{this_pc + 1}"
+        if this_pc < len(pcs) and isinstance(pcs[this_pc], dict):
+            name = str(pcs[this_pc].get("name") or name)
+        host = rustdesk_bridge.local_ipv4()
+        devices = settings.get("devices") or []
+        if this_pc < len(devices) and isinstance(devices[this_pc], dict):
+            # Ulož host IP u vlastního slotu, ať ostatní umí matchovat.
+            if host and not str(devices[this_pc].get("host") or "").strip():
+                devices[this_pc]["host"] = host
+        try:
+            self._input_sync.publish_rd(
+                name=name,
+                host=host,
+                rustdesk_id=rd_id,
+                rustdesk_password=password,
+                this_pc=this_pc,
+            )
+        except Exception as error:
+            print(f"RD announce: {error}")
+
+    def start_rustdesk_prepare(self, password: str):
+        import threading
+
+        def _worker():
+            def progress(msg: str):
+                self._sync_bridge.prepare_status.emit(str(msg))
+
+            result = rustdesk_bridge.prepare_host(password, progress=progress)
+            self._sync_bridge.prepare_done.emit(result)
+
+        threading.Thread(target=_worker, name="vibe-rd-prepare", daemon=True).start()
+
+    def _on_rd_prepare_status(self, text: str):
+        if self._settings_window is not None:
+            self._settings_window.set_prepare_status(text)
+
+    def _on_rd_prepare_done(self, result: object):
+        if not isinstance(result, dict):
+            return
+        if self._settings_window is not None:
+            self._settings_window.set_prepare_done(result)
+        if not result.get("ok"):
+            return
+        rd_id = str(result.get("id") or "").strip()
+        host = str(result.get("host") or "").strip() or rustdesk_bridge.local_ipv4()
+        password = str(self.settings.get("rustdesk_host_password") or "").strip()
+        if self._settings_window is not None and hasattr(
+            self._settings_window, "_rd_host_password"
+        ):
+            typed = self._settings_window._rd_host_password.text().strip()
+            if typed:
+                password = typed
+                self.settings["rustdesk_host_password"] = password
+        self.settings["rustdesk_local_id"] = rd_id
+        this_pc = int(self.settings.get("this_pc") or 0)
+        devices = self.settings.setdefault("devices", [])
+        while len(devices) <= this_pc:
+            devices.append({"name": f"PC{len(devices) + 1}", "host": "", "online": True})
+        if isinstance(devices[this_pc], dict):
+            if host:
+                devices[this_pc]["host"] = host
+            # Vlastní slot nepotřebuje remote RD ID pro connect na sebe.
+        save_settings(self.settings)
+        self.announce_rustdesk()
+        self.rebuild_devices()
+        if self._settings_window is not None:
+            self._settings_window.refresh_device_rd_fields()
+
+    def _on_rd_peer(self, payload: object):
+        if not isinstance(payload, dict):
+            return
+        rd_id = str(payload.get("rustdesk_id") or "").strip()
+        if not rd_id:
+            return
+        local_id = str(self.settings.get("rustdesk_local_id") or "").strip()
+        if local_id and rd_id == local_id:
+            return
+        host = str(payload.get("host") or "").strip()
+        local_ip = rustdesk_bridge.local_ipv4()
+        if host and local_ip and host == local_ip:
+            return
+        name = str(payload.get("name") or "").strip()
+        password = str(payload.get("rustdesk_password") or "").strip()
+        if not password:
+            password = str(self.settings.get("rustdesk_host_password") or "").strip()
+        peer_slot = payload.get("this_pc")
+        devices = self.settings.setdefault("devices", [])
+        while len(devices) < 3:
+            devices.append({"name": f"PC{len(devices) + 1}", "host": "", "online": True})
+        pcs = self.settings.get("pcs") or []
+        index = self._match_rd_device_index(devices, pcs, name=name, host=host, peer_slot=peer_slot)
+        if index is None:
+            return
+        this_pc = int(self.settings.get("this_pc") or 0)
+        if index == this_pc:
+            return
+        entry = devices[index] if isinstance(devices[index], dict) else {}
+        changed = False
+        if rd_id and entry.get("rustdesk_id") != rd_id:
+            entry["rustdesk_id"] = rd_id
+            changed = True
+        if password and entry.get("rustdesk_password") != password:
+            entry["rustdesk_password"] = password
+            changed = True
+        if host and entry.get("host") != host:
+            entry["host"] = host
+            changed = True
+        if name and not str(entry.get("name") or "").strip():
+            entry["name"] = name
+            changed = True
+        if rd_id:
+            entry["stream"] = "rustdesk"
+        entry["online"] = True
+        devices[index] = entry
+        if not changed:
+            return
+        save_settings(self.settings)
+        self.rebuild_devices()
+        if self._settings_window is not None and self._settings_window.isVisible():
+            self._settings_window.refresh_device_rd_fields()
+            self._settings_window.set_prepare_status(
+                f"LAN sync · {name or host or rd_id}"
+            )
+
+    def _match_rd_device_index(
+        self,
+        devices: list,
+        pcs: list,
+        *,
+        name: str,
+        host: str,
+        peer_slot,
+    ) -> int | None:
+        # 1) explicitní slot z announce
+        try:
+            if peer_slot is not None:
+                slot = int(peer_slot)
+                if 0 <= slot < len(devices):
+                    return slot
+        except (TypeError, ValueError):
+            pass
+        host_l = host.strip().lower()
+        name_l = name.strip().lower()
+        # 2) shoda IP
+        if host_l:
+            for index, device in enumerate(devices):
+                if not isinstance(device, dict):
+                    continue
+                if str(device.get("host") or "").strip().lower() == host_l:
+                    return index
+        # 3) shoda jména (pcs / devices)
+        if name_l:
+            for index, device in enumerate(devices):
+                if not isinstance(device, dict):
+                    continue
+                if str(device.get("name") or "").strip().lower() == name_l:
+                    return index
+            for index, pc in enumerate(pcs):
+                if not isinstance(pc, dict):
+                    continue
+                if str(pc.get("name") or "").strip().lower() == name_l:
+                    return index
+        # 4) první cizí slot bez RD ID
+        this_pc = int(self.settings.get("this_pc") or 0)
+        for index, device in enumerate(devices):
+            if index == this_pc or not isinstance(device, dict):
+                continue
+            if not str(device.get("rustdesk_id") or "").strip():
+                return index
+        return None
 
     def _section_label(self, text: str) -> QLabel:
         label = QLabel(text)

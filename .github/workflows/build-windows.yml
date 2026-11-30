@@ -1,0 +1,54 @@
+name: Build Windows portable
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "main.py"
+      - "vibe.spec"
+      - "build_win.bat"
+      - "pyi_rth_vibe.py"
+      - "requirements.txt"
+      - "rustdesk_bridge.py"
+      - ".github/workflows/build-windows.yml"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Install deps + PyInstaller
+        run: |
+          python -m pip install -U pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Build with PyInstaller
+        run: |
+          pyinstaller --noconfirm --clean vibe.spec
+
+      - name: Pack portable folder
+        shell: pwsh
+        run: |
+          $out = "Vibe-portable"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item -Recurse -Force "dist\Vibe\*" $out
+          @"
+          Vibe — přenosná verze (CI)
+          Spusť Vibe.exe v této složce.
+          Celou složku můžeš kopírovat na USB / jiné PC.
+          "@ | Set-Content -Encoding UTF8 "$out\CTI-ME.txt"
+          Compress-Archive -Path "$out\*" -DestinationPath "Vibe-portable.zip" -Force
+
+      - name: Upload ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vibe-portable-windows
+          path: Vibe-portable.zip
+          if-no-files-found: error

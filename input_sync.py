@@ -1,7 +1,9 @@
-"""Sdílení aktivního vstupu monitoru po LAN.
+"""Sdílení aktivního vstupu monitoru + RustDesk credentials po LAN.
 
 DDC přes neaktivní kabel často hlásí špatný „current“ — proto po přepnutí
 pošleme stav UDP broadcastem, ať všechny Vibe instance ukazují totéž.
+
+Stejným kanálem se šíří vibe_rd (RD ID + heslo) pro automatické PIP.
 """
 
 from __future__ import annotations
@@ -15,15 +17,22 @@ from typing import Callable
 SYNC_PORT = 50008
 
 ActiveCallback = Callable[[str, int], None]
+RdCallback = Callable[[dict], None]
 
 
 class InputSync:
-    def __init__(self, on_active: ActiveCallback | None = None):
+    def __init__(
+        self,
+        on_active: ActiveCallback | None = None,
+        on_rd: RdCallback | None = None,
+    ):
         self._on_active = on_active
+        self._on_rd = on_rd
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._last: dict[str, tuple[int, float]] = {}
+        self._last_rd: dict[str, dict] = {}
 
     def start(self):
         if self._thread is not None:
@@ -53,25 +62,55 @@ class InputSync:
                 pass
             self._sock = None
 
+    def _broadcast(self, payload: dict) -> None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            for host in ("255.255.255.255", "127.0.0.1"):
+                try:
+                    sock.sendto(data, (host, SYNC_PORT))
+                except OSError:
+                    pass
+        finally:
+            sock.close()
+
     def publish(self, monitor_token: str, code: int):
         token = str(monitor_token or "").strip().lower()
         if not token:
             return
         code = int(code)
         self._last[token] = (code, time.monotonic())
-        payload = json.dumps(
+        self._broadcast(
             {"type": "input_active", "monitor": token, "code": code, "ts": time.time()}
-        ).encode("utf-8")
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-            for host in ("255.255.255.255", "127.0.0.1"):
-                try:
-                    sock.sendto(payload, (host, SYNC_PORT))
-                except OSError:
-                    pass
-        finally:
-            sock.close()
+        )
+
+    def publish_rd(
+        self,
+        *,
+        name: str,
+        host: str,
+        rustdesk_id: str,
+        rustdesk_password: str = "",
+        this_pc: int | None = None,
+    ) -> None:
+        """Pošli lokální RD credentials ostatním Vibe na LAN."""
+        rd_id = str(rustdesk_id or "").strip()
+        if not rd_id:
+            return
+        payload = {
+            "type": "vibe_rd",
+            "name": str(name or "").strip()[:40],
+            "host": str(host or "").strip()[:80],
+            "rustdesk_id": rd_id[:64],
+            "rustdesk_password": str(rustdesk_password or "")[:128],
+            "ts": time.time(),
+        }
+        if this_pc is not None:
+            payload["this_pc"] = int(this_pc)
+        key = rd_id
+        self._last_rd[key] = payload
+        self._broadcast(payload)
 
     def remembered(self, monitor_token: str) -> int | None:
         token = str(monitor_token or "").strip().lower()
@@ -87,7 +126,7 @@ class InputSync:
         assert self._sock is not None
         while not self._stop.is_set():
             try:
-                data, _addr = self._sock.recvfrom(2048)
+                data, _addr = self._sock.recvfrom(4096)
             except socket.timeout:
                 continue
             except OSError:
@@ -98,18 +137,30 @@ class InputSync:
                 message = json.loads(data.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
                 continue
-            if message.get("type") != "input_active":
+            if not isinstance(message, dict):
                 continue
-            token = str(message.get("monitor") or "").strip().lower()
-            try:
-                code = int(message.get("code"))
-            except (TypeError, ValueError):
-                continue
-            if not token:
-                continue
-            self._last[token] = (code, time.monotonic())
-            if self._on_active is not None:
+            kind = str(message.get("type") or "")
+            if kind == "input_active":
+                token = str(message.get("monitor") or "").strip().lower()
                 try:
-                    self._on_active(token, code)
-                except Exception:
-                    pass
+                    code = int(message.get("code"))
+                except (TypeError, ValueError):
+                    continue
+                if not token:
+                    continue
+                self._last[token] = (code, time.monotonic())
+                if self._on_active is not None:
+                    try:
+                        self._on_active(token, code)
+                    except Exception:
+                        pass
+            elif kind == "vibe_rd":
+                rd_id = str(message.get("rustdesk_id") or "").strip()
+                if not rd_id:
+                    continue
+                self._last_rd[rd_id] = message
+                if self._on_rd is not None:
+                    try:
+                        self._on_rd(message)
+                    except Exception:
+                        pass
