@@ -242,7 +242,7 @@ from PyQt6.QtWidgets import (
 )
 
 APP_NAME = "Monitor"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 STREAM_SIZE = QSize(720, 405)
 STREAM_EDGE = 6
@@ -3295,6 +3295,7 @@ class VibeWindow(QWidget):
         self._settings_window: SettingsWindow | None = None
         self._monitor_task: _MonitorTask | None = None
         self._monitors_started = False
+        self._stream_runtime_started = False
         self._last_monitors: list[monitors.MonitorInfo] = []
         self._pending_switch: tuple[str, int] | None = None
         self._input_retries = 0
@@ -3335,6 +3336,9 @@ class VibeWindow(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+        if sys.platform == "win32":
+            # Overlay nesmí při LAN sync / DWM překreslení krást fokus.
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setStyleSheet("QWidget { background-color: transparent; }")
 
         self._size_anim = QPropertyAnimation(self, b"geometry", self)
@@ -3423,28 +3427,36 @@ class VibeWindow(QWidget):
         return header
 
     def rebuild_devices(self):
-        clear_layout(self._device_layout)
-        self._rows.clear()
+        # Bez updatesEnabled by clear_layout na Win vykreslil prázdný tenký pruh
+        # (to problikávající „prázdné okno“ z fotky).
+        self.setUpdatesEnabled(False)
+        try:
+            clear_layout(self._device_layout)
+            self._rows.clear()
 
-        heading = QLabel("PIP")
-        heading.setStyleSheet(
-            "color: rgba(255, 255, 255, 120); font-size: 10px; font-weight: 700; background: transparent;"
-        )
-        self._device_layout.addWidget(heading)
+            heading = QLabel("PIP")
+            heading.setStyleSheet(
+                "color: rgba(255, 255, 255, 120); font-size: 10px; font-weight: 700; background: transparent;"
+            )
+            self._device_layout.addWidget(heading)
 
-        third = bool(self.settings.get("third_pc", True))
-        for index, pc in enumerate(self.settings.get("pcs") or []):
-            if index == 2 and not third:
-                continue
-            row = DeviceRow(index, f"PIP PC{index + 1}", self.settings["accent"], pc["name"])
-            row.selected.connect(self._toggle_pip)
-            self._rows.append(row)
-            self._device_layout.addWidget(row)
-        if self._pip_index is not None and all(row.index != self._pip_index for row in self._rows):
-            self._pip_index = None
-        self._paint_roles()
-        if self.isVisible():
-            self._fit_to_content(recenter=False)
+            third = bool(self.settings.get("third_pc", True))
+            for index, pc in enumerate(self.settings.get("pcs") or []):
+                if index == 2 and not third:
+                    continue
+                row = DeviceRow(index, f"PIP PC{index + 1}", self.settings["accent"], pc["name"])
+                row.selected.connect(self._toggle_pip)
+                self._rows.append(row)
+                self._device_layout.addWidget(row)
+            if self._pip_index is not None and all(
+                row.index != self._pip_index for row in self._rows
+            ):
+                self._pip_index = None
+            self._paint_roles()
+            if self.isVisible():
+                self._fit_to_content(recenter=False)
+        finally:
+            self.setUpdatesEnabled(True)
 
     def _paint_roles(self):
         colors = self.settings.get("colors") or {}
@@ -3497,7 +3509,9 @@ class VibeWindow(QWidget):
         if visible:
             self.show()
             if sys.platform == "win32":
-                QTimer.singleShot(0, lambda: _enable_windows_glass(self))
+                QTimer.singleShot(
+                    0, lambda: _enable_windows_glass(self, no_activate=True)
+                )
         if self._settings_window is not None:
             sw_visible = self._settings_window.isVisible()
             self._settings_window.setWindowFlags(
@@ -3545,7 +3559,9 @@ class VibeWindow(QWidget):
         self.raise_()
         self.activateWindow()
         if sys.platform == "win32":
-            QTimer.singleShot(0, lambda: _enable_windows_glass(self))
+            QTimer.singleShot(
+                0, lambda: _enable_windows_glass(self, no_activate=True)
+            )
 
     def quit_app(self):
         self._force_quit = True
@@ -3619,6 +3635,13 @@ class VibeWindow(QWidget):
                 self._pip_index = None
                 self._paint_roles()
             return
+        # WebRTC viewer potřebuje lokální runtime (když remote není RD).
+        if not self._stream_runtime_started or not stream_rtc.get_runtime().running:
+            self._stream_runtime_started = True
+            try:
+                stream_rtc.get_runtime().start()
+            except Exception as error:
+                print(f"Stream server: {error}")
         existing = self._streams.get(id(device))
         if existing is not None:
             existing.raise_()
@@ -3730,12 +3753,26 @@ class VibeWindow(QWidget):
         if not self._monitors_started:
             self._monitors_started = True
             QTimer.singleShot(0, self._load_monitors)
-        QTimer.singleShot(0, self._start_stream_runtime)
+        if not self._stream_runtime_started:
+            self._stream_runtime_started = True
+            QTimer.singleShot(0, self._start_stream_runtime)
         if sys.platform == "win32" and not self._glass_ready:
             self._glass_ready = True
-            _enable_windows_glass(self)
+            _enable_windows_glass(self, no_activate=True)
+
+    def _needs_webrtc_host(self) -> bool:
+        """WebRTC host jen když nějaké cizí zařízení nejede přes RustDesk."""
+        this_pc = int(self.settings.get("this_pc") or 0)
+        for index, device in enumerate(self.settings.get("devices") or []):
+            if index == this_pc or not isinstance(device, dict):
+                continue
+            if not rustdesk_bridge.device_uses_rustdesk(device):
+                return True
+        return False
 
     def _start_stream_runtime(self):
+        if not self._needs_webrtc_host():
+            return
         try:
             if sys.platform == "darwin":
                 if not stream_rtc.mac_screen_access():
@@ -3962,6 +3999,7 @@ class VibeWindow(QWidget):
             return
         entry = devices[index] if isinstance(devices[index], dict) else {}
         changed = False
+        rename = False
         if rd_id and entry.get("rustdesk_id") != rd_id:
             entry["rustdesk_id"] = rd_id
             changed = True
@@ -3974,14 +4012,19 @@ class VibeWindow(QWidget):
         if name and not str(entry.get("name") or "").strip():
             entry["name"] = name
             changed = True
-        if rd_id:
+            rename = True
+        if rd_id and entry.get("stream") != "rustdesk":
             entry["stream"] = "rustdesk"
+            changed = True
         entry["online"] = True
         devices[index] = entry
         if not changed:
             return
         save_settings(self.settings)
-        self.rebuild_devices()
+        # Credentials se na hlavním panelu neukazují — rebuild PIP řádků
+        # (clear_layout) na Win problikával celé okno ~každých 15–30 s.
+        if rename:
+            self.rename_device(index, str(entry.get("name") or name))
         if self._settings_window is not None and self._settings_window.isVisible():
             self._settings_window.refresh_device_rd_fields()
             self._settings_window.set_prepare_status(
@@ -4176,6 +4219,8 @@ class VibeWindow(QWidget):
         self._shared_active[token] = code
         if not self._last_monitors:
             return
+        # Jen přepni highlight — full rebuild layoutu na Win problikává celé okno.
+        touched = False
         rebuilt: list[monitors.MonitorInfo] = []
         for item in self._last_monitors:
             if _monitor_token(item.name) != token or not item.inputs:
@@ -4190,47 +4235,64 @@ class VibeWindow(QWidget):
                     item.key, item.name, item.builtin, inputs, item.note, item.listed
                 )
             )
+            touched = True
+            for row in self._input_rows:
+                if row.key == item.key:
+                    row.set_active(row.code == code)
         self._last_monitors = rebuilt
-        self._rebuild_inputs(rebuilt)
+        if touched:
+            self._paint_roles()
 
     def _rebuild_inputs(self, found: list[monitors.MonitorInfo]):
-        clear_layout(self._input_layout)
-        self._input_rows.clear()
-        self._input_layout.addWidget(self._section_label("MONITOR"))
-        if not found:
-            self._input_layout.addWidget(self._note_label("Žádný monitor"))
-        for monitor in found:
-            art = MonitorArt()
-            self._input_layout.addWidget(art, 0, Qt.AlignmentFlag.AlignHCenter)
-            name = QLabel(monitor.name)
-            name.setToolTip(monitor.name)
-            name.setMinimumWidth(0)
-            name.setFixedHeight(18)
-            name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-            name.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            name.setStyleSheet(
-                "color: white; font-size: 12px; font-weight: 600; background: transparent;"
-            )
-            self._input_layout.addWidget(name)
-            if monitor.inputs:
-                for source in monitor.inputs:
-                    row = InputRow(monitor.key, source.code, source.name, source.active, self.settings["accent"])
-                    row.monitor_name = monitor.name
-                    row.source_name = source.name
-                    title, subtitle, tip = self._input_caption(
-                        monitor.name, source.name, source.active, source.code
+        self.setUpdatesEnabled(False)
+        try:
+            clear_layout(self._input_layout)
+            self._input_rows.clear()
+            self._input_layout.addWidget(self._section_label("MONITOR"))
+            if not found:
+                self._input_layout.addWidget(self._note_label("Žádný monitor"))
+            for monitor in found:
+                art = MonitorArt()
+                self._input_layout.addWidget(art, 0, Qt.AlignmentFlag.AlignHCenter)
+                name = QLabel(monitor.name)
+                name.setToolTip(monitor.name)
+                name.setMinimumWidth(0)
+                name.setFixedHeight(18)
+                name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+                name.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                name.setStyleSheet(
+                    "color: white; font-size: 12px; font-weight: 600; background: transparent;"
+                )
+                self._input_layout.addWidget(name)
+                if monitor.inputs:
+                    for source in monitor.inputs:
+                        row = InputRow(
+                            monitor.key,
+                            source.code,
+                            source.name,
+                            source.active,
+                            self.settings["accent"],
+                        )
+                        row.monitor_name = monitor.name
+                        row.source_name = source.name
+                        title, subtitle, tip = self._input_caption(
+                            monitor.name, source.name, source.active, source.code
+                        )
+                        row.set_caption(title, subtitle, tip)
+                        row.chosen.connect(self._switch_input)
+                        self._input_rows.append(row)
+                        self._input_layout.addWidget(row)
+                else:
+                    self._input_layout.addWidget(
+                        self._note_label(monitor.note or "Bez vstupů")
                     )
-                    row.set_caption(title, subtitle, tip)
-                    row.chosen.connect(self._switch_input)
-                    self._input_rows.append(row)
-                    self._input_layout.addWidget(row)
-            else:
-                self._input_layout.addWidget(self._note_label(monitor.note or "Bez vstupů"))
-        if self._settings_window is not None and self._settings_window.isVisible():
-            self._settings_window.reload_inputs()
-        self._paint_roles()
-        if self.isVisible():
-            self._fit_to_content(recenter=False)
+            if self._settings_window is not None and self._settings_window.isVisible():
+                self._settings_window.reload_inputs()
+            self._paint_roles()
+            if self.isVisible():
+                self._fit_to_content(recenter=False)
+        finally:
+            self.setUpdatesEnabled(True)
 
     def named_input_rows(self) -> list[tuple[str, int, str, str]]:
         rows: list[tuple[str, int, str, str]] = []
@@ -4397,34 +4459,58 @@ def _stream_window_flags(always_on_top: bool = True):
     return flags
 
 
-def _hide_from_taskbar(widget) -> None:
+def _apply_win_exstyle(hwnd: int, style: int) -> None:
+    """Nastav EXSTYLE bez aktivace okna (jinak DWM na Win problikne)."""
+    import ctypes
+
+    user32 = ctypes.WinDLL("user32")
+    user32.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+    user32.SetWindowLongPtrW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_ssize_t,
+    ]
+    user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+    user32.SetWindowPos.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint,
+    ]
+    user32.SetWindowPos.restype = ctypes.c_int
+    user32.SetWindowLongPtrW(hwnd, -20, style)
+    # SWP_NOACTIVATE | NOMOVE | NOSIZE | NOZORDER | FRAMECHANGED
+    user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0010 | 0x0002 | 0x0001 | 0x0004 | 0x0020)
+
+
+def _hide_from_taskbar(widget, *, no_activate: bool = False) -> None:
     """Windows: schovej z taskbaru bez Qt.Tool (ten bliká)."""
     if sys.platform != "win32":
         return
     try:
+        hwnd = int(widget.winId())
         import ctypes
 
         user32 = ctypes.WinDLL("user32")
-        hwnd = int(widget.winId())
-        GWL_EXSTYLE = -20
-        WS_EX_TOOLWINDOW = 0x00000080
-        WS_EX_APPWINDOW = 0x00040000
         user32.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
         user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
-        user32.SetWindowLongPtrW.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_ssize_t,
-        ]
-        user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
-        style = int(user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE))
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_APPWINDOW = 0x00040000
+        WS_EX_NOACTIVATE = 0x08000000
+        style = int(user32.GetWindowLongPtrW(hwnd, -20))
         style = (style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
-        user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style)
+        if no_activate:
+            style |= WS_EX_NOACTIVATE
+        _apply_win_exstyle(hwnd, style)
     except Exception:
         return
 
 
-def _enable_windows_glass(widget):
+def _enable_windows_glass(widget, *, no_activate: bool = False):
     """Na Windows jinak zůstane průhledné okno neviditelné.
 
     Nikdy nevolat ShowWindow(SW_RESTORE) / SetForegroundWindow — to způsobovalo
@@ -4467,12 +4553,16 @@ def _enable_windows_glass(widget):
 
         user32.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
         user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
-        user32.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
-        user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
-        style = user32.GetWindowLongPtrW(hwnd, -20)
+        style = int(user32.GetWindowLongPtrW(hwnd, -20))
         # WS_EX_LAYERED pro průhlednost — bez ShowWindow/SetForegroundWindow.
-        user32.SetWindowLongPtrW(hwnd, -20, style | 0x00080000)
-        _hide_from_taskbar(widget)
+        style |= 0x00080000
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_APPWINDOW = 0x00040000
+        WS_EX_NOACTIVATE = 0x08000000
+        style = (style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
+        if no_activate:
+            style |= WS_EX_NOACTIVATE
+        _apply_win_exstyle(hwnd, style)
     except Exception:
         return
 
@@ -4493,10 +4583,14 @@ def main():
         app.setFont(QFont("Segoe UI", 10))
     window = VibeWindow()
     window.show()
-    window.raise_()
-    window.activateWindow()
     if sys.platform == "win32":
-        QTimer.singleShot(0, lambda: _enable_windows_glass(window))
+        # Bez raise_/activate — jinak always-on-top overlay ukradne fokus.
+        QTimer.singleShot(
+            0, lambda: _enable_windows_glass(window, no_activate=True)
+        )
+    else:
+        window.raise_()
+        window.activateWindow()
     sys.exit(app.exec())
 
 

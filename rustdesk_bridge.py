@@ -168,6 +168,23 @@ def download_installer() -> Path:
         raise RuntimeError(f"Stahování RustDesku selhalo: {error}") from error
 
 
+def _win_hidden_kwargs() -> dict:
+    """Win: schovej konzoli i GUI flash (RD --get-id / --server umí probliknout)."""
+    if sys.platform != "win32":
+        return {}
+    kwargs: dict = {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    }
+    try:
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = subprocess.SW_HIDE
+        kwargs["startupinfo"] = startupinfo
+    except Exception:
+        pass
+    return kwargs
+
+
 def _run(cmd: list[str], *, timeout: float = 120, check: bool = False) -> subprocess.CompletedProcess:
     kwargs: dict = {
         "capture_output": True,
@@ -175,8 +192,7 @@ def _run(cmd: list[str], *, timeout: float = 120, check: bool = False) -> subpro
         "timeout": timeout,
         "check": check,
     }
-    if sys.platform == "win32":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    kwargs.update(_win_hidden_kwargs())
     return subprocess.run(cmd, **kwargs)
 
 
@@ -387,12 +403,12 @@ def ensure_running(*, progress: callable | None = None) -> None:
     if sys.platform == "win32":
         _run(["sc", "start", "Rustdesk"], timeout=30)
         if not is_rustdesk_running():
-            kwargs: dict = {
+            kwargs = {
                 "stdout": subprocess.DEVNULL,
                 "stderr": subprocess.DEVNULL,
                 "start_new_session": True,
-                "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
             }
+            kwargs.update(_win_hidden_kwargs())
             subprocess.Popen([str(exe), "--server"], **kwargs)
         return
 

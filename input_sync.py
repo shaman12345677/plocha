@@ -148,7 +148,11 @@ class InputSync:
                     continue
                 if not token:
                     continue
+                prev = self._last.get(token)
                 self._last[token] = (code, time.monotonic())
+                # Stejný stav znovu (vč. echo vlastního broadcastu) → žádný UI rebuild.
+                if prev is not None and int(prev[0]) == code:
+                    continue
                 if self._on_active is not None:
                     try:
                         self._on_active(token, code)
@@ -158,7 +162,26 @@ class InputSync:
                 rd_id = str(message.get("rustdesk_id") or "").strip()
                 if not rd_id:
                     continue
+                fingerprint = (
+                    rd_id,
+                    str(message.get("host") or "").strip(),
+                    str(message.get("rustdesk_password") or "").strip(),
+                    str(message.get("name") or "").strip(),
+                    message.get("this_pc"),
+                )
+                prev = self._last_rd.get(rd_id)
+                prev_fp = None
+                if isinstance(prev, dict):
+                    prev_fp = (
+                        rd_id,
+                        str(prev.get("host") or "").strip(),
+                        str(prev.get("rustdesk_password") or "").strip(),
+                        str(prev.get("name") or "").strip(),
+                        prev.get("this_pc"),
+                    )
                 self._last_rd[rd_id] = message
+                if prev_fp == fingerprint:
+                    continue
                 if self._on_rd is not None:
                     try:
                         self._on_rd(message)
