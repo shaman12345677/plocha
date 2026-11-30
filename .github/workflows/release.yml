@@ -45,6 +45,9 @@ jobs:
 
   macos:
     runs-on: macos-14
+    # Privátní repo často nemá macOS minuty → job se zruší hned.
+    # Win release musí projít i bez Macu.
+    continue-on-error: true
     permissions:
       contents: write
     steps:
@@ -106,6 +109,7 @@ jobs:
 
   publish:
     needs: [windows, macos]
+    if: always() && needs.windows.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -119,6 +123,14 @@ jobs:
         run: |
           set -e
           FILES=$(find dist -type f -name '*.zip')
-          gh release create "$GITHUB_REF_NAME" $FILES \
-            --title "Monitor $GITHUB_REF_NAME" \
-            --generate-notes
+          if [ -z "$FILES" ]; then
+            echo "Žádný zip artifact" >&2
+            exit 1
+          fi
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" $FILES --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" $FILES \
+              --title "Monitor $GITHUB_REF_NAME" \
+              --generate-notes
+          fi
