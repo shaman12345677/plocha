@@ -120,12 +120,55 @@ if (-not (Test-Path -LiteralPath $exePath)) {
     }
 }
 
-Log "Starting $exePath"
+if (-not (Test-Path -LiteralPath $exePath)) {
+    Log "FAIL: exe nenalezeno v Cil=$Cil"
+    exit 1
+}
+
+# GH zip ma Zone.Identifier — bez Unblock Start-Process casto „projde“ a GUI se neukaze.
+Log "Unblock MOTW…"
 try {
-    Start-Process -FilePath $exePath -WorkingDirectory $Cil
-    Log "Started OK"
+    Get-ChildItem -LiteralPath $Cil -Recurse -Force -ErrorAction SilentlyContinue |
+        Unblock-File -ErrorAction SilentlyContinue
 } catch {
-    Log "Start failed: $_"
+    Log "Unblock warn: $_"
+}
+
+Start-Sleep -Seconds 1
+Log "Starting $exePath (Cil=$Cil)"
+$started = $false
+try {
+    $proc = Start-Process -FilePath $exePath -WorkingDirectory $Cil -PassThru -WindowStyle Normal -ErrorAction Stop
+    if ($null -ne $proc) {
+        Log "Started OK PID=$($proc.Id)"
+        $started = $true
+    }
+} catch {
+    Log "Start-Process failed: $_"
+}
+
+if (-not $started) {
+    # Fallback: cmd start — spolehliveji oddeli GUI od skryteho powershellu.
+    Log "Fallback: cmd start"
+    $cmd = "cmd.exe"
+    $arg = "/c start `"`" /D `"$Cil`" `"$exePath`""
+    try {
+        Start-Process -FilePath $cmd -ArgumentList $arg -WindowStyle Hidden -ErrorAction Stop
+        Start-Sleep -Seconds 2
+        $alive = Get-Process -Name $procName -ErrorAction SilentlyContinue
+        if ($alive) {
+            Log "Fallback OK PIDs=$(($alive | ForEach-Object { $_.Id }) -join ',')"
+            $started = $true
+        } else {
+            Log "Fallback: proces po startu nebezi"
+        }
+    } catch {
+        Log "Fallback failed: $_"
+    }
+}
+
+if (-not $started) {
+    Log "FAIL: Monitor se nepodarilo spustit. Spust rucne: $exePath"
     exit 1
 }
 
