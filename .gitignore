@@ -20,3 +20,6 @@ Vibe-portable.zip
 Vibe-portable/
 Monitor-portable.zip
 Monitor-portable/
+update_token.txt
+.monitor_gh_token
+settings.json

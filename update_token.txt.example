@@ -1,0 +1,6 @@
+# Zkopíruj jako update_token.txt (vedle Monitor.exe / ve složce projektu).
+# Classic PAT: scope "repo" (privátní Releases).
+# Fine-grained: Repository access = plocha, Permissions → Contents: Read.
+#
+# ghpt_... nebo ghp_...
+ghp_PASTE_TOKEN_HERE

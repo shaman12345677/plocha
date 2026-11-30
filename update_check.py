@@ -47,15 +47,39 @@ def version_newer(remote: str, local: str) -> bool:
     return parse_version(remote) > parse_version(local)
 
 
+def _token_file_candidates() -> list[Path]:
+    paths = [
+        install_dir() / "update_token.txt",
+        install_dir() / ".monitor_gh_token",
+        Path(__file__).resolve().parent / "update_token.txt",
+        Path(__file__).resolve().parent / ".monitor_gh_token",
+    ]
+    # Windows portable: vedle Monitor.exe
+    if getattr(sys, "frozen", False):
+        paths.insert(0, Path(sys.executable).resolve().parent / "update_token.txt")
+    return paths
+
+
 def resolve_token(explicit: str | None = None) -> str:
-    """Token pro privátní GH: argument → settings env → GH env."""
-    for value in (
-        explicit,
-        os.environ.get("MONITOR_GH_TOKEN"),
-        os.environ.get("GITHUB_TOKEN"),
-        os.environ.get("GH_TOKEN"),
-    ):
+    """Token pro privátní GH.
+
+    Pořadí: explicit → MONITOR_GH_TOKEN → update_token.txt → GH_TOKEN/GITHUB_TOKEN.
+    (Cursor často nastaví neplatný GITHUB_TOKEN do env — soubor má přednost.)
+    """
+    for value in (explicit, os.environ.get("MONITOR_GH_TOKEN")):
         text = str(value or "").strip()
+        if text:
+            return text
+    for path in _token_file_candidates():
+        try:
+            if path.is_file():
+                text = path.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+                if text and not text.startswith("#"):
+                    return text
+        except OSError:
+            continue
+    for key in ("GH_TOKEN", "GITHUB_TOKEN"):
+        text = str(os.environ.get(key) or "").strip()
         if text:
             return text
     return ""
@@ -246,10 +270,15 @@ def check_latest(repo: str = DEFAULT_REPO, token: str = "") -> dict:
     try:
         data = _http_json(url, token=token)
     except urllib.error.HTTPError as error:
-        if error.code in (401, 403, 404):
+        if error.code in (401, 403):
             raise RuntimeError(
-                "GitHub Releases nedostupné (privátní repo?). "
-                "Nastav token v Monitor → Aktualizace / MONITOR_GH_TOKEN."
+                "GitHub auth selhala (401/403). Zkontroluj token "
+                "(update_token.txt / Nastavení / MONITOR_GH_TOKEN)."
+            ) from error
+        if error.code == 404:
+            raise RuntimeError(
+                "Žádný GitHub Release (nebo špatné repo). "
+                "Vytvoř tag v* s assetem *-win-x64.zip / *-macos-arm64.zip."
             ) from error
         raise
     tag = str(data.get("tag_name") or "")
