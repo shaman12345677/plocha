@@ -1,6 +1,10 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec pro Monitor (Windows). Spouštěj přes build_win.bat."""
+"""PyInstaller spec pro Monitor (Windows onedir / macOS .app)."""
 
+from __future__ import annotations
+
+import re
+import sys as _sys
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_all, collect_dynamic_libs
@@ -9,6 +13,19 @@ try:
     spec_dir = Path(SPECPATH)
 except NameError:
     spec_dir = Path(__file__).resolve().parent
+
+
+def _app_version() -> str:
+    try:
+        text = (spec_dir / "main.py").read_text(encoding="utf-8")
+    except OSError:
+        return "0.0.0"
+    match = re.search(r'APP_VERSION\s*=\s*"([^"]+)"', text)
+    return match.group(1) if match else "0.0.0"
+
+
+APP_VERSION = _app_version()
+BUNDLE_ID = "cz.samek.monitor"
 
 datas = []
 binaries = []
@@ -95,8 +112,6 @@ pyz = PYZ(a.pure)
 
 # Bez konzole — chyby jdou do vibe-crash.log (pyi_rth_vibe.py).
 # Win: .ico · Mac: .icns (fallback .ico/.png).
-import sys as _sys
-
 _icon = None
 _icon_candidates = []
 if _sys.platform == "darwin":
@@ -135,7 +150,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=str(_icon) if _icon.is_file() else None,
+    icon=str(_icon) if _icon is not None and _icon.is_file() else None,
 )
 
 coll = COLLECT(
@@ -147,3 +162,25 @@ coll = COLLECT(
     upx_exclude=[],
     name="Monitor",
 )
+
+# macOS: zabal onedir do .app (podpis + notarizace v build_mac.sh).
+if _sys.platform == "darwin":
+    app = BUNDLE(
+        coll,
+        name="Monitor.app",
+        icon=str(_icon) if _icon is not None and _icon.is_file() else None,
+        bundle_identifier=BUNDLE_ID,
+        info_plist={
+            "CFBundleName": "Monitor",
+            "CFBundleDisplayName": "Monitor",
+            "CFBundleShortVersionString": APP_VERSION,
+            "CFBundleVersion": APP_VERSION,
+            "CFBundleIdentifier": BUNDLE_ID,
+            "NSHighResolutionCapable": True,
+            "NSRequiresAquaSystemAppearance": False,
+            "LSMinimumSystemVersion": "12.0",
+            "NSAppleEventsUsageDescription": "Monitor ovládá RustDesk a systémové dialogy.",
+            "NSScreenCaptureUsageDescription": "Monitor potřebuje přístup k obrazovce pro stream / host.",
+            "NSAccessibilityUsageDescription": "Monitor potřebuje Zpřístupnění pro vzdálený vstup.",
+        },
+    )

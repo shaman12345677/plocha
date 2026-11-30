@@ -23,12 +23,23 @@ Dřívější WebRTC stream (aiortc) zůstává jako fallback, když zařízení
 
 ## Rychlý start (macOS)
 
-1. Release zip `Monitor-*-macos-arm64.zip` (nebo zdroj + `./spustit.command`)
+1. Release zip `Monitor-*-macos-arm64.zip` (podepsaný + notarizovaný), nebo vývoj: `./spustit.command`
 2. Nastavení → společné heslo → **Připravit tento PC**
 3. Jednou povol RustDesk: **Zpřístupnění** + **Nahrávání obrazovky**
 4. Po přípravě má RD běžet na pozadí (služba / Login Items); bez toho se k Macu nepřipojíš, když RD není ručně otevřený
 
 Podrobnosti: [`RUSTDESK.txt`](RUSTDESK.txt)
+
+### Build + notarizace (Mac)
+
+Podepisování bere credentials z `/Users/samekt/Documents/programovani/Podpis` (Developer ID + App Store Connect API klíč):
+
+```bash
+./build_mac.sh
+```
+
+Vznikne `Monitor.app` (v `/tmp/...`) + `dist-mac/Monitor-*-macos-arm64.zip` připravený na GitHub Release.  
+Volitelně zkopíruj [`.env.build.example`](.env.build.example) → `.env.build`. Entitlements: [`packaging/entitlements.mac.plist`](packaging/entitlements.mac.plist).
 
 ## Nastavení
 
@@ -64,13 +75,19 @@ pip install -r requirements.txt
 python main.py              # nebo ./spustit.command / spustit.bat
 ```
 
-Windows portable build:
+Windows portable:
 
 ```bat
 build_win.bat
 ```
 
-nebo CI: workflow **Build Windows portable** / tag `v*` → **Release Monitor**.
+macOS notarizovaný `.app` (lokálně, viz Podpis):
+
+```bash
+./build_mac.sh
+```
+
+CI: workflow **Build Windows portable** / tag `v*` → **Release Monitor** (Win zip; Mac notarizace = `build_mac.sh`).
 
 ## Struktura (hlavní)
 

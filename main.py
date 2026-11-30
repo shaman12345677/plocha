@@ -2501,15 +2501,6 @@ class SettingsWindow(QWidget):
         self._update_token.setPlaceholderText("GH token (privátní repo) · classic/PAT read:packages,repo")
         self._update_token.setEchoMode(QLineEdit.EchoMode.Password)
         layout.addWidget(self._form_row("GitHub token", self._update_token))
-        upd_hint = QLabel(
-            "Win: *-win-x64.zip · Mac: *-macos-arm64.zip (source i Monitor.app). "
-            "Privátní repo = token; nebo env MONITOR_GH_TOKEN. settings.json se nemaže."
-        )
-        upd_hint.setWordWrap(True)
-        upd_hint.setStyleSheet(
-            "color: rgba(255,255,255,160); font-size: 11px; background: transparent;"
-        )
-        layout.addWidget(upd_hint)
         self._update_btn = QPushButton("Zkontrolovat teď")
         self._update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._update_btn.setFixedHeight(32)
