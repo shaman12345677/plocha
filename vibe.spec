@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec pro Vibe (Windows). Spouštěj přes build_win.bat."""
+"""PyInstaller spec pro Monitor (Windows). Spouštěj přes build_win.bat."""
 
 from pathlib import Path
 
@@ -31,6 +31,7 @@ hiddenimports = [
     "monitors",
     "input_sync",
     "rustdesk_bridge",
+    "update_check",
 ]
 
 for pkg in ("PyQt6", "aiortc", "av", "aiohttp", "cv2", "dxcam"):
@@ -48,10 +49,24 @@ except Exception:
     pass
 
 # UI assety (monitor.png atd.) — jinak MonitorArt nemá obrázek.
-for asset in ("monitor.png", "settings.json"):
+for asset in (
+    "monitor.png",
+    "settings.json",
+    "monitor-app.png",
+    "monitor-app.ico",
+    "vibe.png",
+    "vibe.ico",
+    "aktualizace.ps1",
+):
     path = spec_dir / asset
     if path.is_file():
         datas.append((str(path), "."))
+assets_dir = spec_dir / "assets"
+if assets_dir.is_dir():
+    for asset in ("monitor-app.png", "monitor-app.ico", "vibe.png", "vibe.ico"):
+        path = assets_dir / asset
+        if path.is_file():
+            datas.append((str(path), "assets"))
 
 a = Analysis(
     ["main.py"],
@@ -69,12 +84,18 @@ a = Analysis(
 pyz = PYZ(a.pure)
 
 # Bez konzole — chyby jdou do vibe-crash.log (pyi_rth_vibe.py).
+_icon = spec_dir / "monitor-app.ico"
+if not _icon.is_file():
+    _icon = spec_dir / "vibe.ico"
+if not _icon.is_file():
+    _icon = spec_dir / "assets" / "monitor-app.ico"
+
 exe = EXE(
     pyz,
     a.scripts,
     [],
     exclude_binaries=True,
-    name="Vibe",
+    name="Monitor",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -85,6 +106,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=str(_icon) if _icon.is_file() else None,
 )
 
 coll = COLLECT(
@@ -94,5 +116,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name="Vibe",
+    name="Monitor",
 )

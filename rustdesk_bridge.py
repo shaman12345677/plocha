@@ -22,7 +22,7 @@ import urllib.request
 from pathlib import Path
 
 GITHUB_API = "https://api.github.com/repos/rustdesk/rustdesk/releases/latest"
-USER_AGENT = "Vibe-RustDesk-Setup/1.0"
+USER_AGENT = "Monitor-RustDesk-Setup/1.0"
 
 
 def find_rustdesk() -> Path | None:
@@ -81,7 +81,7 @@ def cache_dir() -> Path:
         base = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir())
     else:
         base = Path.home() / "Library" / "Caches" if sys.platform == "darwin" else Path.home() / ".cache"
-    path = base / "Vibe" / "rustdesk"
+    path = base / "Monitor" / "rustdesk"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -274,6 +274,181 @@ def ensure_installed(progress: callable | None = None) -> Path:
     raise RuntimeError("Silent instalace RustDesku je zatím jen Windows a Mac.")
 
 
+_RD_DAEMON_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+    <dict>
+        <key>Label</key>
+        <string>com.carriez.RustDesk_service</string>
+        <key>AssociatedBundleIdentifiers</key>
+        <string>com.carriez.rustdesk</string>
+        <key>KeepAlive</key>
+        <true/>
+        <key>ThrottleInterval</key>
+        <integer>1</integer>
+        <key>ProgramArguments</key>
+        <array>
+            <string>/Applications/RustDesk.app/Contents/MacOS/service</string>
+        </array>
+        <key>RunAtLoad</key>
+        <true/>
+        <key>WorkingDirectory</key>
+        <string>/Applications/RustDesk.app/Contents/MacOS/</string>
+        <key>StandardErrorPath</key>
+        <string>/var/log/rustdesk_service.err</string>
+        <key>StandardOutPath</key>
+        <string>/var/log/rustdesk_service.out</string>
+    </dict>
+</plist>
+"""
+
+_RD_AGENT_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+    <dict>
+        <key>Label</key>
+        <string>com.carriez.RustDesk_server</string>
+        <key>AssociatedBundleIdentifiers</key>
+        <string>com.carriez.rustdesk</string>
+        <key>LimitLoadToSessionType</key>
+        <array>
+            <string>LoginWindow</string>
+            <string>Aqua</string>
+        </array>
+        <key>KeepAlive</key>
+        <dict>
+            <key>SuccessfulExit</key>
+            <false/>
+            <key>AfterInitialDemand</key>
+            <false/>
+        </dict>
+        <key>ThrottleInterval</key>
+        <integer>1</integer>
+        <key>RunAtLoad</key>
+        <true/>
+        <key>ProgramArguments</key>
+        <array>
+            <string>/Applications/RustDesk.app/Contents/MacOS/RustDesk</string>
+            <string>--server</string>
+        </array>
+        <key>WorkingDirectory</key>
+        <string>/Applications/RustDesk.app/Contents/MacOS/</string>
+        <key>ProcessType</key>
+        <string>Interactive</string>
+    </dict>
+</plist>
+"""
+
+
+def mac_service_installed() -> bool:
+    return Path("/Library/LaunchDaemons/com.carriez.RustDesk_service.plist").is_file()
+
+
+def is_rustdesk_running() -> bool:
+    try:
+        result = _run(["pgrep", "-x", "RustDesk"], timeout=5)
+        if result.returncode == 0:
+            return True
+    except Exception:
+        pass
+    if sys.platform == "win32":
+        result = _run(
+            ["tasklist", "/FI", "IMAGENAME eq rustdesk.exe"],
+            timeout=10,
+        )
+        return "rustdesk.exe" in (result.stdout or "").lower()
+    return False
+
+
+def ensure_running(*, progress: callable | None = None) -> None:
+    """Ať RD přijímá spojení i bez ručně otevřeného okna."""
+    if is_rustdesk_running():
+        return
+    exe = find_rustdesk()
+    if exe is None:
+        raise FileNotFoundError("RustDesk není nainstalovaný.")
+    if progress:
+        progress("Spouštím RustDesk na pozadí…")
+    if sys.platform == "darwin":
+        # Preferuj --server (headless přijímání); fallback open -a.
+        try:
+            subprocess.Popen(
+                [str(exe), "--server"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception:
+            _run(["open", "-a", "RustDesk", "--args", "--server"], timeout=30)
+        time.sleep(1.5)
+        if not is_rustdesk_running():
+            _run(["open", "-a", "RustDesk"], timeout=30)
+        return
+    if sys.platform == "win32":
+        _run(["sc", "start", "Rustdesk"], timeout=30)
+        if not is_rustdesk_running():
+            kwargs: dict = {
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "start_new_session": True,
+                "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            }
+            subprocess.Popen([str(exe), "--server"], **kwargs)
+        return
+
+
+def _install_mac_launch_items() -> None:
+    """Napiš LaunchDaemon + LaunchAgent a načti je (admin)."""
+    daemon_path = "/Library/LaunchDaemons/com.carriez.RustDesk_service.plist"
+    agent_path = "/Library/LaunchAgents/com.carriez.RustDesk_server.plist"
+    tmp = cache_dir()
+    daemon_tmp = tmp / "com.carriez.RustDesk_service.plist"
+    agent_tmp = tmp / "com.carriez.RustDesk_server.plist"
+    daemon_tmp.write_text(_RD_DAEMON_PLIST, encoding="utf-8")
+    agent_tmp.write_text(_RD_AGENT_PLIST, encoding="utf-8")
+
+    # Console user uid pro bootstrap LaunchAgent do gui domény.
+    uid = os.getuid()
+    try:
+        who = _run(
+            ["stat", "-f", "%u", "/dev/console"],
+            timeout=5,
+        )
+        if who.returncode == 0 and (who.stdout or "").strip().isdigit():
+            uid = int((who.stdout or "").strip())
+    except Exception:
+        pass
+
+    script = f"""
+set -e
+cp "{daemon_tmp}" "{daemon_path}"
+cp "{agent_tmp}" "{agent_path}"
+chown root:wheel "{daemon_path}" "{agent_path}"
+chmod 644 "{daemon_path}" "{agent_path}"
+launchctl bootout system "{daemon_path}" 2>/dev/null || true
+launchctl unload -w "{daemon_path}" 2>/dev/null || true
+launchctl bootstrap system "{daemon_path}" 2>/dev/null || launchctl load -w "{daemon_path}"
+launchctl enable system/com.carriez.RustDesk_service 2>/dev/null || true
+launchctl kickstart -k system/com.carriez.RustDesk_service 2>/dev/null || true
+# Agent: system-wide v /Library/LaunchAgents — načti pro přihlášeného uživatele.
+launchctl bootout gui/{uid} "{agent_path}" 2>/dev/null || true
+launchctl bootstrap gui/{uid} "{agent_path}" 2>/dev/null || launchctl asuser {uid} launchctl load -w "{agent_path}"
+launchctl enable gui/{uid}/com.carriez.RustDesk_server 2>/dev/null || true
+launchctl kickstart -k gui/{uid}/com.carriez.RustDesk_server 2>/dev/null || true
+"""
+    _elevated_mac(script.replace("\n", "; "))
+
+    # Login item jako pojistka (bez admin).
+    _run(
+        [
+            "osascript",
+            "-e",
+            'tell application "System Events" to if not (exists login item "RustDesk") then make login item at end with properties {path:"/Applications/RustDesk.app", hidden:true}',
+        ],
+        timeout=20,
+    )
+
+
 def ensure_service(exe: Path | None = None, progress: callable | None = None) -> None:
     exe = exe or find_rustdesk()
     if exe is None:
@@ -286,7 +461,18 @@ def ensure_service(exe: Path | None = None, progress: callable | None = None) ->
         _run(["sc", "start", "Rustdesk"], timeout=30)
         return
     if sys.platform == "darwin":
-        _elevated_mac(f'"{exe}" --install-service')
+        # Oficiální flag + naše plist instalace (na Macu --install-service často nestačí).
+        try:
+            _elevated_mac(f'"{exe}" --install-service')
+        except Exception:
+            pass
+        _install_mac_launch_items()
+        ensure_running(progress=progress)
+        if not mac_service_installed() and not is_rustdesk_running():
+            raise RuntimeError(
+                "Služba RustDesk se nenainstalovala. "
+                "Zkus v RD kliknout Install / povolit Accessibility."
+            )
         return
     raise RuntimeError("Služba RD: jen Windows a Mac.")
 
@@ -347,15 +533,23 @@ def prepare_host(
             progress("Nastavuji heslo…")
         set_permanent_password(password, exe)
         if progress:
+            progress("Spouštím přijímání…")
+        ensure_running(progress=progress)
+        if progress:
             progress("Čtu RustDesk ID…")
         # Po instalaci služby chvíli počkej na IPC.
         time.sleep(2.0)
         rd_id = get_id(exe)
+        svc = ""
+        if sys.platform == "darwin":
+            svc = " · služba OK" if mac_service_installed() else " · RD běží (zkontroluj Login Items)"
+        elif sys.platform == "win32":
+            svc = " · služba"
         return {
             "ok": True,
             "id": rd_id,
             "host": local_ipv4(),
-            "message": f"Hotovo · ID {rd_id}",
+            "message": f"Hotovo · ID {rd_id}{svc}",
         }
     except Exception as error:
         return {"ok": False, "id": "", "host": local_ipv4(), "message": str(error)}
@@ -375,7 +569,7 @@ def connect(
     if exe is None:
         raise FileNotFoundError(
             "RustDesk není nainstalovaný na tomto PC. "
-            "Ve Vibe → Nastavení → Připravit tento PC."
+            "V Monitor → Nastavení → Připravit tento PC."
         )
 
     password = str(password or "")

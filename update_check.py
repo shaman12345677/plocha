@@ -1,0 +1,481 @@
+"""Autoaktualizace Monitoru z GitHub Releases (Windows + macOS zip).
+
+Funguje i u privátního repa (token). Mac: source zip i budoucí Monitor.app build.
+Vzor: gh-autoaktualizace — releases/latest → platform zip → aktualizace.ps1 / .sh
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Callable
+
+DEFAULT_REPO = "shaman12345677/plocha"
+USER_AGENT = "Monitor-UpdateCheck/1.0"
+
+StatusCb = Callable[[str], None]
+
+_lock = threading.Lock()
+_last_check = 0.0
+
+
+def parse_version(text: str) -> tuple[int, ...]:
+    raw = str(text or "").strip()
+    if raw.lower().startswith("v"):
+        raw = raw[1:]
+    parts: list[int] = []
+    for chunk in re.split(r"[^\d]+", raw):
+        if chunk.isdigit():
+            parts.append(int(chunk))
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:4])
+
+
+def version_newer(remote: str, local: str) -> bool:
+    return parse_version(remote) > parse_version(local)
+
+
+def resolve_token(explicit: str | None = None) -> str:
+    """Token pro privátní GH: argument → settings env → GH env."""
+    for value in (
+        explicit,
+        os.environ.get("MONITOR_GH_TOKEN"),
+        os.environ.get("GITHUB_TOKEN"),
+        os.environ.get("GH_TOKEN"),
+    ):
+        text = str(value or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def _auth_headers(token: str = "") -> dict[str, str]:
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def bundle_app_path(exe: Path | None = None) -> Path | None:
+    """Cesta k Monitor.app, pokud běžíme z frozen .app."""
+    if not getattr(sys, "frozen", False) or sys.platform != "darwin":
+        return None
+    exe = (exe or Path(sys.executable)).resolve()
+    for parent in [exe, *exe.parents]:
+        if parent.name.endswith(".app"):
+            return parent
+        if parent.name == "Contents" and parent.parent.name.endswith(".app"):
+            return parent.parent
+    text = str(exe)
+    if ".app/Contents/MacOS" in text:
+        return Path(text.split(".app/Contents/MacOS")[0] + ".app")
+    return None
+
+
+def install_dir() -> Path:
+    """Cíl aktualizace: složka s .app / onedir / zdrojovým stromem."""
+    app = bundle_app_path()
+    if app is not None:
+        # Zip typicky obsahuje Monitor.app → cil = parent (.app vedle sebe).
+        return app.parent
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def mac_arch_tag() -> str:
+    machine = platform.machine().lower()
+    if machine in ("arm64", "aarch64"):
+        return "arm64"
+    return "x64"
+
+
+def platform_asset_hints() -> list[str]:
+    if sys.platform == "win32":
+        return ["win-x64.zip", "win_x64.zip", "windows.zip"]
+    if sys.platform == "darwin":
+        arch = mac_arch_tag()
+        return [
+            f"macos-{arch}.zip",
+            f"macos_{arch}.zip",
+            f"darwin-{arch}.zip",
+            "macos-app.zip",
+            "macos.zip",
+            "darwin.zip",
+            "osx.zip",
+        ]
+    return ["linux.zip"]
+
+
+def _http_json(url: str, token: str = "") -> dict:
+    req = urllib.request.Request(url, headers=_auth_headers(token))
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _download(url: str, dest: Path, token: str = "", on_status: StatusCb | None = None) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    # Privátní release asset vyžaduje token i na browser_download_url.
+    headers = _auth_headers(token)
+    headers["Accept"] = "application/octet-stream"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=300) as resp, dest.open("wb") as out:
+        total = int(resp.headers.get("Content-Length") or 0)
+        done = 0
+        while True:
+            chunk = resp.read(256 * 1024)
+            if not chunk:
+                break
+            out.write(chunk)
+            done += len(chunk)
+            if on_status and total > 0:
+                pct = min(99, int(done * 100 / total))
+                on_status(f"Stahuji update… {pct} %")
+
+
+def _score_asset(name: str) -> int:
+    low = name.lower()
+    if not low.endswith(".zip"):
+        return -1
+    hints = platform_asset_hints()
+    score = 0
+    for i, hint in enumerate(hints):
+        if hint in low:
+            score = max(score, 100 - i)
+    if sys.platform == "win32":
+        if "win" in low:
+            score = max(score, 40)
+        if "mac" in low or "darwin" in low or "osx" in low:
+            return -1
+    elif sys.platform == "darwin":
+        if "mac" in low or "darwin" in low or "osx" in low:
+            score = max(score, 40)
+        if "win" in low:
+            return -1
+        arch = mac_arch_tag()
+        if arch == "arm64" and ("arm64" in low or "aarch64" in low):
+            score += 20
+        if arch == "x64" and ("x64" in low or "x86_64" in low):
+            score += 20
+        # Preferovat app/build zip před čistým source, když oba existují.
+        if ".app" in low or "appbundle" in low or "frozen" in low:
+            score += 15
+    if "monitor" in low:
+        score += 5
+    return score
+
+
+def _pick_zip_asset(assets: list) -> tuple[str, str] | None:
+    best: tuple[int, str, str] | None = None
+    for asset in assets or []:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "")
+        url = str(asset.get("browser_download_url") or "")
+        # U privátních releasů spolehlivější API asset URL (id).
+        asset_id = asset.get("id")
+        api_url = ""
+        if asset_id:
+            # repo se doplní v check_latest — tady necháme download_url
+            api_url = str(asset.get("url") or "")
+        if not name:
+            continue
+        score = _score_asset(name)
+        if score < 0:
+            continue
+        # Preferuj api url když je token (private); jinak browser_download_url.
+        use_url = api_url or url
+        if not use_url:
+            continue
+        if best is None or score > best[0]:
+            best = (score, name, use_url)
+    if best is None or best[0] <= 0:
+        return None
+    return best[1], best[2]
+
+
+def find_update_payload(extract_root: Path) -> Path | None:
+    """Najdi složku s Monitor.exe / Monitor.app / main.py."""
+    markers_file = ("Monitor.exe", "Vibe.exe", "main.py", "aktualizace.ps1", "aktualizace.sh")
+    if (extract_root / "Monitor.app").is_dir():
+        return extract_root
+    if any((extract_root / m).exists() for m in markers_file):
+        return extract_root
+    # Jedna podsložka (zip s keepParent)
+    children = [p for p in extract_root.iterdir() if p.is_dir() and not p.name.startswith(".")]
+    if len(children) == 1:
+        child = children[0]
+        if child.name.endswith(".app"):
+            return extract_root
+        if (child / "Monitor.app").is_dir() or any((child / m).exists() for m in markers_file):
+            return child
+    for path in extract_root.rglob("Monitor.app"):
+        if path.is_dir():
+            return path.parent
+    for name in ("Monitor.exe", "main.py"):
+        for path in extract_root.rglob(name):
+            if path.is_file():
+                return path.parent
+    # Frozen mac onedir: binárka Monitor bez přípony
+    for path in extract_root.rglob("Monitor"):
+        if path.is_file() and os.access(path, os.X_OK):
+            return path.parent
+    return None
+
+
+def check_latest(repo: str = DEFAULT_REPO, token: str = "") -> dict:
+    """Vrátí {tag, version, zip_name, zip_url, notes} nebo raises."""
+    token = resolve_token(token)
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    try:
+        data = _http_json(url, token=token)
+    except urllib.error.HTTPError as error:
+        if error.code in (401, 403, 404):
+            raise RuntimeError(
+                "GitHub Releases nedostupné (privátní repo?). "
+                "Nastav token v Monitor → Aktualizace / MONITOR_GH_TOKEN."
+            ) from error
+        raise
+    tag = str(data.get("tag_name") or "")
+    picked = _pick_zip_asset(data.get("assets") or [])
+    if not picked:
+        plat = "win-x64.zip" if sys.platform == "win32" else f"macos-{mac_arch_tag()}.zip"
+        raise RuntimeError(f"Na GitHub Release chybí {plat} asset.")
+    name, zip_url = picked
+    return {
+        "tag": tag,
+        "version": tag[1:] if tag.lower().startswith("v") else tag,
+        "zip_name": name,
+        "zip_url": zip_url,
+        "notes": str(data.get("body") or "")[:500],
+    }
+
+
+def _restart_hint(target: Path) -> str:
+    if sys.platform == "darwin":
+        app = target / "Monitor.app"
+        if app.is_dir():
+            return str(app)
+        # Aktualizace přímo .app jako Cil (méně časté)
+        if target.name.endswith(".app"):
+            return str(target)
+        if (target / "spustit.command").is_file():
+            return str(target / "spustit.command")
+        if (target / "Monitor").is_file():
+            return str(target / "Monitor")
+    if sys.platform == "win32":
+        for name in ("Monitor.exe", "Vibe.exe"):
+            if (target / name).is_file():
+                return str(target / name)
+    return ""
+
+
+def apply_update(
+    zip_url: str,
+    *,
+    token: str = "",
+    on_status: StatusCb | None = None,
+) -> None:
+    """Stáhni zip, rozbal, spusť aktualizační skript (přežije kill app)."""
+    if sys.platform not in ("win32", "darwin"):
+        raise RuntimeError("Self-update zip: Windows a macOS.")
+
+    token = resolve_token(token)
+    target = install_dir()
+    work = Path(tempfile.mkdtemp(prefix="monitor-update-"))
+    zip_path = work / "update.zip"
+    extract = work / "extract"
+    extract.mkdir(parents=True, exist_ok=True)
+
+    if on_status:
+        on_status("Stahuji update…")
+    _download(zip_url, zip_path, token=token, on_status=on_status)
+    if on_status:
+        on_status("Rozbaluji…")
+    shutil.unpack_archive(str(zip_path), str(extract))
+    payload = find_update_payload(extract)
+    if payload is None:
+        raise RuntimeError("V zipu chybí Monitor (exe / .app / main.py).")
+
+    if on_status:
+        on_status("Spouštím výměnu souborů…")
+
+    if sys.platform == "win32":
+        if not getattr(sys, "frozen", False):
+            raise RuntimeError("Windows update jen u zabaleného Monitor.exe.")
+        script = payload / "aktualizace.ps1"
+        if not script.is_file():
+            bundled = target / "aktualizace.ps1"
+            if bundled.is_file():
+                shutil.copy2(bundled, script)
+            else:
+                raise RuntimeError("V zipu chybí aktualizace.ps1.")
+        cmd = [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script),
+            "-Zdroj",
+            str(payload),
+            "-Cil",
+            str(target),
+            "-Exe",
+            "Monitor.exe",
+        ]
+        subprocess.Popen(
+            cmd,
+            cwd=str(payload),
+            close_fds=True,
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return
+
+    # macOS — source i budoucí Monitor.app / onedir build
+    script = payload / "aktualizace.sh"
+    if not script.is_file():
+        for candidate in (
+            target / "aktualizace.sh",
+            Path(__file__).resolve().parent / "aktualizace.sh",
+        ):
+            if candidate.is_file():
+                shutil.copy2(candidate, script)
+                break
+        else:
+            raise RuntimeError("V zipu chybí aktualizace.sh.")
+    script.chmod(script.stat().st_mode | 0o755)
+    restart = _restart_hint(target)
+    # Když zip přinese Monitor.app a cil je parent, restart = nový .app
+    if (payload / "Monitor.app").is_dir():
+        restart = str(target / "Monitor.app")
+    cmd = [
+        "/bin/bash",
+        str(script),
+        "-Zdroj",
+        str(payload),
+        "-Cil",
+        str(target),
+    ]
+    if restart:
+        cmd.extend(["-Restart", restart])
+    subprocess.Popen(
+        cmd,
+        cwd=str(payload),
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def run_check(
+    current_version: str,
+    *,
+    repo: str = DEFAULT_REPO,
+    token: str = "",
+    enabled: bool = True,
+    force: bool = False,
+    on_status: StatusCb | None = None,
+) -> dict:
+    """Zkontroluj update. Vrací {ok, state, message, remote?}."""
+    global _last_check
+    if not force and not enabled:
+        return {"ok": True, "state": "disabled", "message": "Autoaktualizace vypnutá."}
+    if sys.platform not in ("win32", "darwin"):
+        return {
+            "ok": True,
+            "state": "skipped",
+            "message": "Autoaktualizace zip: Windows a macOS.",
+        }
+    if sys.platform == "win32" and not getattr(sys, "frozen", False) and not force:
+        return {
+            "ok": True,
+            "state": "skipped",
+            "message": "Dev režim — update se nespouští.",
+        }
+
+    if not _lock.acquire(blocking=False):
+        return {"ok": False, "state": "busy", "message": "Kontrola už běží."}
+    try:
+        now = time.monotonic()
+        if not force and _last_check and now - _last_check < 60:
+            return {"ok": True, "state": "throttled", "message": "Kontrola byla právě teď."}
+        _last_check = now
+        token = resolve_token(token)
+        if on_status:
+            on_status("Kontroluji GitHub Releases…")
+        try:
+            latest = check_latest(repo, token=token)
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, RuntimeError) as error:
+            return {"ok": False, "state": "error", "message": str(error)}
+        remote = str(latest.get("version") or "")
+        if not version_newer(remote, current_version):
+            return {
+                "ok": True,
+                "state": "uptodate",
+                "message": f"Aktuální ({current_version}).",
+                "remote": remote,
+            }
+        if on_status:
+            on_status(f"Nová verze {remote} — stahuji…")
+        try:
+            apply_update(str(latest["zip_url"]), token=token, on_status=on_status)
+        except Exception as error:
+            return {"ok": False, "state": "error", "message": str(error), "remote": remote}
+        return {
+            "ok": True,
+            "state": "updating",
+            "message": f"Aktualizuji na {remote}… Monitor se restartuje.",
+            "remote": remote,
+        }
+    finally:
+        _lock.release()
+
+
+def start_background_checker(
+    current_version: str,
+    *,
+    enabled_getter: Callable[[], bool],
+    repo_getter: Callable[[], str] | None = None,
+    token_getter: Callable[[], str] | None = None,
+    on_status: StatusCb | None = None,
+    startup_delay_sec: float = 45.0,
+    interval_sec: float = 86_400.0,
+) -> None:
+    """Jednou po startu + denně (daemon thread)."""
+
+    def _loop():
+        time.sleep(max(5.0, startup_delay_sec))
+        while True:
+            try:
+                run_check(
+                    current_version,
+                    repo=(repo_getter() if repo_getter else DEFAULT_REPO),
+                    token=(token_getter() if token_getter else ""),
+                    enabled=bool(enabled_getter()),
+                    force=False,
+                    on_status=on_status,
+                )
+            except Exception:
+                pass
+            time.sleep(max(3600.0, interval_sec))
+
+    threading.Thread(target=_loop, name="monitor-update", daemon=True).start()

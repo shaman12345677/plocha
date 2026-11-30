@@ -2,7 +2,7 @@
 setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0"
 
-echo === Vibe portable build (Windows) ===
+echo === Monitor portable build (Windows) ===
 echo Vystup: jedna slozka ke kopirovani. Bez instalace.
 echo.
 
@@ -27,12 +27,12 @@ echo Pouzivam: %PYLAUNCH%
 
 rem PyInstaller NESMI stavet na sitovem/cloud disku (Y:\, iCloud, …).
 rem WinError 64 = EndUpdateResource na sitove ceste.
-set "LOCAL_ROOT=%LOCALAPPDATA%\vibe-plocha"
+set "LOCAL_ROOT=%LOCALAPPDATA%\monitor-plocha"
 set "BENV=%LOCAL_ROOT%\build-venv"
 set "WORK=%LOCAL_ROOT%\pyi-work"
 set "DIST=%LOCAL_ROOT%\pyi-dist"
-set "OUT=%LOCAL_ROOT%\Vibe-portable"
-set "ZIP=%LOCAL_ROOT%\Vibe-portable.zip"
+set "OUT=%LOCAL_ROOT%\Monitor-portable"
+set "ZIP=%LOCAL_ROOT%\Monitor-portable.zip"
 
 echo Build bezi na mistnim disku:
 echo   %LOCAL_ROOT%
@@ -77,24 +77,26 @@ if errorlevel 1 (
     exit /b 1
 )
 
-if not exist "%DIST%\Vibe\Vibe.exe" (
-    echo Chybi %DIST%\Vibe\Vibe.exe
+if not exist "%DIST%\Monitor\Monitor.exe" (
+    echo Chybi %DIST%\Monitor\Monitor.exe
     pause
     exit /b 1
 )
 
-echo Pripravuji Vibe-portable...
+echo Pripravuji Monitor-portable...
 mkdir "%OUT%" >nul 2>&1
-xcopy /E /I /Y "%DIST%\Vibe\*" "%OUT%\" >nul
+xcopy /E /I /Y "%DIST%\Monitor\*" "%OUT%\" >nul
+copy /Y "%~dp0aktualizace.ps1" "%OUT%\aktualizace.ps1" >nul
 (
-    echo Vibe — prenosna verze
+    echo Monitor — prenosna verze
     echo.
-    echo Spust Vibe.exe v teto slozce.
+    echo Spust Monitor.exe v teto slozce.
     echo Celou slozku muzes kopirovat na USB / jine PC.
     echo Python ani instalator nejsou potreba.
     echo.
-    echo Kdyz app spadne, vznikne vibe-crash.log vedle Vibe.exe.
-    echo Pro ladění: Spustit-debug.bat
+    echo Kdyz app spadne, vznikne vibe-crash.log vedle Monitor.exe.
+    echo Pro ladeni: Spustit-debug.bat
+    echo Autoaktualizace: GitHub Releases ^(*-win-x64.zip^).
     echo.
     echo Na Windows muze Defender poprve chvili kontrolovat soubory.
 ) > "%OUT%\CTI-ME.txt"
@@ -102,8 +104,8 @@ xcopy /E /I /Y "%DIST%\Vibe\*" "%OUT%\" >nul
 (
     echo @echo off
     echo cd /d "%%~dp0"
-    echo echo Spoustim Vibe — chyby zustanou v tomto okne.
-    echo Vibe.exe
+    echo echo Spoustim Monitor — chyby zustanou v tomto okne.
+    echo Monitor.exe
     echo echo.
     echo echo Exit code: %%ERRORLEVEL%%
     echo if exist vibe-crash.log type vibe-crash.log
@@ -121,15 +123,15 @@ if errorlevel 1 (
 
 rem Volitelna kopie ZIP zpet k projektu (i na Y:\) — jen hotovy archiv, ne temp build.
 if exist "%ZIP%" (
-    copy /Y "%ZIP%" "%~dp0Vibe-portable.zip" >nul 2>&1
-    if not errorlevel 1 echo Kopie ZIP: %~dp0Vibe-portable.zip
+    copy /Y "%ZIP%" "%~dp0Monitor-portable.zip" >nul 2>&1
+    if not errorlevel 1 echo Kopie ZIP: %~dp0Monitor-portable.zip
 )
 
 echo.
 echo Hotovo — portable bez instalace.
 echo Slozka: %OUT%
 echo ZIP:    %ZIP%
-echo Spust:  Vibe.exe uvnitr slozky.
+echo Spust:  Monitor.exe uvnitr slozky.
 echo.
 explorer "%OUT%"
 pause

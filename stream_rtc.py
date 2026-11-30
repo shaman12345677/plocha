@@ -961,7 +961,7 @@ def friendly_connect_error(error: BaseException, host: str) -> str:
     if "Connect call failed" in text or "Cannot connect to host" in text:
         return (
             f"Nejde se připojit na {host}:{SIGNAL_PORT}. "
-            "Na tom PC musí běžet Vibe a firewall musí povolit port 50007."
+            "Na tom PC musí běžet Monitor a firewall musí povolit port 50007."
         )
     return f"Chyba: {error}"
 
@@ -1900,7 +1900,7 @@ class StreamRuntime:
             text = str(error).lower()
             if "address already in use" in text or "10048" in text or "48" in text:
                 raise OSError(
-                    f"Port {self.port} užívá jiný proces. Zavři druhou kopii Vibe a spusť znovu."
+                    f"Port {self.port} užívá jiný proces. Zavři druhou kopii Monitor a spusť znovu."
                 ) from error
             raise
         print(f"Stream server naslouchá na 0.0.0.0:{self.port}")
@@ -2376,7 +2376,7 @@ class StreamRuntime:
                                 on_status("Čekám na keyframe…")
                             elif misses >= 6 and not live:
                                 on_status(
-                                    "Dekódování selhává. Restartuj Vibe na vysílači."
+                                    "Dekódování selhává. Restartuj Monitor na vysílači."
                                 )
                                 exit_reason = "decode_timeout"
                                 break

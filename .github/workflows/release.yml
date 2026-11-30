@@ -1,0 +1,124 @@
+name: Release Monitor (Windows + macOS)
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - name: Install deps + PyInstaller
+        run: |
+          python -m pip install -U pip
+          python -m pip install -r requirements.txt pyinstaller
+      - name: Build
+        run: pyinstaller --noconfirm --clean vibe.spec
+      - name: Pack win-x64 zip
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $ver = $tag.TrimStart('v')
+          $stage = "Monitor-$ver-win-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -Recurse -Force "dist\Monitor\*" $stage
+          Copy-Item -Force "aktualizace.ps1" "$stage\aktualizace.ps1"
+          Copy-Item -Force "aktualizace.sh" "$stage\aktualizace.sh" -ErrorAction SilentlyContinue
+          "Monitor $ver — Windows portable`nSpusť Monitor.exe." | Set-Content -Encoding UTF8 "$stage\CTI-ME.txt"
+          $zip = "Monitor-$ver-win-x64.zip"
+          if (Test-Path $zip) { Remove-Item $zip -Force }
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+          echo "WIN_ZIP=$zip" >> $env:GITHUB_ENV
+      - name: Upload win artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-zip
+          path: ${{ env.WIN_ZIP }}
+
+  macos:
+    runs-on: macos-14
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps + PyInstaller
+        run: |
+          python -m pip install -U pip
+          python -m pip install -r requirements.txt pyinstaller
+      - name: Build mac (windowed onedir) + pack zip
+        shell: bash
+        run: |
+          set -e
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          STAGE="Monitor-${VER}-macos-arm64"
+          mkdir -p "$STAGE"
+          # Zkus frozen build; při selhání spadni na source zip (pořád updatovatelný).
+          if pyinstaller --noconfirm --clean vibe.spec; then
+            if [ -d dist/Monitor ]; then
+              cp -R dist/Monitor/* "$STAGE/"
+            elif [ -d dist/Monitor.app ]; then
+              cp -R dist/Monitor.app "$STAGE/"
+            fi
+          fi
+          # Source fallback / doplnění skriptů
+          for f in \
+            main.py update_check.py rustdesk_bridge.py input_sync.py \
+            stream_control.py stream_rtc.py stream_log.py desktop_capture.py \
+            monitors.py mouse_bridge.py mouse_keyboard_bridge.py mouse_receiver.py \
+            requirements.txt aktualizace.sh aktualizace.ps1 spustit.command \
+            RUSTDESK.txt monitor.png monitor-app.png monitor-app.ico vibe.png vibe.ico
+          do
+            if [ -f "$f" ] && [ ! -e "$STAGE/$f" ]; then cp "$f" "$STAGE/"; fi
+          done
+          if [ -d assets ] && [ ! -d "$STAGE/assets" ]; then cp -R assets "$STAGE/"; fi
+          cp -f aktualizace.sh "$STAGE/aktualizace.sh"
+          chmod +x "$STAGE/aktualizace.sh" "$STAGE/spustit.command" 2>/dev/null || true
+          if [ -d "$STAGE/Monitor.app" ]; then
+            chmod -R u+x "$STAGE/Monitor.app/Contents/MacOS" 2>/dev/null || true
+          fi
+          cat > "$STAGE/CTI-ME.txt" <<EOF
+          Monitor $VER — macOS
+          Preferuj Monitor.app / binárku pokud je ve zipu, jinak ./spustit.command.
+          Autoaktualizace: GitHub Releases (*-macos-arm64.zip), i privátní repo + token.
+          EOF
+          ZIP="Monitor-${VER}-macos-arm64.zip"
+          rm -f "$ZIP"
+          (cd "$STAGE" && zip -ry "../$ZIP" .)
+          echo "MAC_ZIP=$ZIP" >> "$GITHUB_ENV"
+          ls -lh "$ZIP"
+      - name: Upload mac artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-zip
+          path: ${{ env.MAC_ZIP }}
+
+  publish:
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          FILES=$(find dist -type f -name '*.zip')
+          gh release create "$GITHUB_REF_NAME" $FILES \
+            --title "Monitor $GITHUB_REF_NAME" \
+            --generate-notes

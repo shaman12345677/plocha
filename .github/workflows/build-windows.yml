@@ -11,6 +11,8 @@ on:
       - "pyi_rth_vibe.py"
       - "requirements.txt"
       - "rustdesk_bridge.py"
+      - "monitor-app.ico"
+      - "monitor-app.png"
       - ".github/workflows/build-windows.yml"
 
 jobs:
@@ -36,19 +38,21 @@ jobs:
       - name: Pack portable folder
         shell: pwsh
         run: |
-          $out = "Vibe-portable"
+          $out = "Monitor-portable"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
-          Copy-Item -Recurse -Force "dist\Vibe\*" $out
+          Copy-Item -Recurse -Force "dist\Monitor\*" $out
+          Copy-Item -Force "aktualizace.ps1" "$out\aktualizace.ps1"
           @"
-          Vibe — přenosná verze (CI)
-          Spusť Vibe.exe v této složce.
+          Monitor — přenosná verze (CI)
+          Spusť Monitor.exe v této složce.
           Celou složku můžeš kopírovat na USB / jiné PC.
+          Autoaktualizace: GitHub Releases (*-win-x64.zip).
           "@ | Set-Content -Encoding UTF8 "$out\CTI-ME.txt"
-          Compress-Archive -Path "$out\*" -DestinationPath "Vibe-portable.zip" -Force
+          Compress-Archive -Path "$out\*" -DestinationPath "Monitor-portable.zip" -Force
 
       - name: Upload ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: Vibe-portable-windows
-          path: Vibe-portable.zip
+          name: Monitor-portable-windows
+          path: Monitor-portable.zip
           if-no-files-found: error

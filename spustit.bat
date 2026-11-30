@@ -89,7 +89,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-ChildItem -LiteralPa
 set "QT_PLUGIN_PATH=%QT_ROOT%\plugins"
 set "QT_QPA_PLATFORM_PLUGIN_PATH=%VENV%\Scripts\platforms"
 set "PATH=%VENV%\Scripts\platforms;%QT_ROOT%\bin;%PATH%"
-echo Spoustim okno. Cerne okno nech otevrene, dokud Vibe bezi.
+echo Spoustim okno. Cerne okno nech otevrene, dokud Monitor bezi.
 "%VENV%\Scripts\python.exe" -u "%~dp0main.py"
 if errorlevel 1 (
     echo.

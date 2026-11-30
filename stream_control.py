@@ -17,7 +17,7 @@ from typing import Any
 
 import stream_log
 
-DROP_DIR_NAME = "VibeDrops"
+DROP_DIR_NAME = "MonitorDrops"
 CLIP_MAX_CHARS = 40_000
 CLIP_IMG_MAX_BYTES = 12 * 1024 * 1024
 FILE_PROGRESS_EVERY = 256_000

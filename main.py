@@ -202,6 +202,7 @@ import monitors
 import rustdesk_bridge
 import stream_control
 import stream_rtc
+import update_check
 from PyQt6.QtGui import (
     QAction,
     QActionGroup,
@@ -235,9 +236,13 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QStackedWidget,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
+
+APP_NAME = "Monitor"
+APP_VERSION = "1.0.0"
 
 STREAM_SIZE = QSize(720, 405)
 STREAM_EDGE = 6
@@ -338,6 +343,10 @@ def load_settings() -> dict:
         "input_fx_style": str(data.get("input_fx_style") or "flash"),
         "rustdesk_host_password": str(data.get("rustdesk_host_password") or ""),
         "rustdesk_local_id": str(data.get("rustdesk_local_id") or ""),
+        "always_on_top": bool(data["always_on_top"]) if "always_on_top" in data else True,
+        "update_enabled": bool(data["update_enabled"]) if "update_enabled" in data else True,
+        "update_repo": str(data.get("update_repo") or "shaman12345677/plocha"),
+        "update_github_token": str(data.get("update_github_token") or ""),
     }
     if settings["accent"] not in ACCENTS:
         settings["accent"] = ACCENTS[0]
@@ -527,6 +536,27 @@ def _gear_pixmap() -> QPixmap:
 
 def _gear_icon() -> QIcon:
     return QIcon(_gear_pixmap())
+
+
+def _app_icon() -> QIcon:
+    """Ikona aplikace (PNG / ICO vedle zdrojů)."""
+    for name in (
+        "monitor-app.ico",
+        "assets/monitor-app.ico",
+        "monitor-app.png",
+        "assets/monitor-app.png",
+        "vibe.ico",
+        "assets/vibe.ico",
+        "vibe.png",
+        "assets/vibe.png",
+    ):
+        path = _resource_path(name)
+        if path.is_file():
+            icon = QIcon(str(path))
+            if not icon.isNull():
+                return icon
+    # Fallback: malý monogram z gear artu.
+    return _gear_icon()
 
 
 def save_settings(settings: dict):
@@ -925,6 +955,7 @@ class _InputSyncBridge(QObject):
     rd = pyqtSignal(object)
     prepare_status = pyqtSignal(str)
     prepare_done = pyqtSignal(object)
+    update_status = pyqtSignal(str)
 
 
 class _StreamBridge(QObject):
@@ -2319,7 +2350,13 @@ class SettingsWindow(QWidget):
         self._color_buttons: dict[str, QPushButton] = {}
 
         self.setWindowTitle("Nastavení")
-        self.setWindowFlags(_window_flags())
+        self.setWindowIcon(_app_icon())
+        self.setWindowFlags(
+            _window_flags(
+                always_on_top=bool(owner.settings.get("always_on_top", True)),
+                tray_tool=(sys.platform == "win32"),
+            )
+        )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
         self.setStyleSheet("QWidget { background: transparent; color: white; }")
@@ -2432,6 +2469,69 @@ class SettingsWindow(QWidget):
         layout.setContentsMargins(8, 8, 8, 0)
         layout.setSpacing(10)
         layout.addWidget(self._section("VZHLED"))
+        self._always_on_top = QCheckBox("Vždy nahoře (nad ostatními okny)")
+        self._always_on_top.setStyleSheet(
+            "QCheckBox { color: white; background: transparent; font-size: 13px; spacing: 8px; }"
+        )
+        layout.addWidget(self._always_on_top)
+        if sys.platform == "win32":
+            tray_note = QLabel(
+                f"Windows: {APP_NAME} běží v oznamovací oblasti (tray), ne na taskbaru."
+            )
+            tray_note.setWordWrap(True)
+            tray_note.setStyleSheet(
+                "color: rgba(255,255,255,170); font-size: 11px; background: transparent;"
+            )
+            layout.addWidget(tray_note)
+        layout.addWidget(self._section("AKTUALIZACE"))
+        self._update_version = QLabel(f"Verze {APP_VERSION}")
+        self._update_version.setStyleSheet(
+            "color: rgba(255,255,255,200); font-size: 12px; background: transparent;"
+        )
+        layout.addWidget(self._update_version)
+        self._update_enabled = QCheckBox("Automatické aktualizace (GitHub Releases)")
+        self._update_enabled.setStyleSheet(
+            "QCheckBox { color: white; background: transparent; font-size: 13px; spacing: 8px; }"
+        )
+        layout.addWidget(self._update_enabled)
+        self._update_token = self._field()
+        self._update_token.setPlaceholderText("GH token (privátní repo) · classic/PAT read:packages,repo")
+        self._update_token.setEchoMode(QLineEdit.EchoMode.Password)
+        layout.addWidget(self._form_row("GitHub token", self._update_token))
+        upd_hint = QLabel(
+            "Win: *-win-x64.zip · Mac: *-macos-arm64.zip (source i Monitor.app). "
+            "Privátní repo = token; nebo env MONITOR_GH_TOKEN. settings.json se nemaže."
+        )
+        upd_hint.setWordWrap(True)
+        upd_hint.setStyleSheet(
+            "color: rgba(255,255,255,160); font-size: 11px; background: transparent;"
+        )
+        layout.addWidget(upd_hint)
+        self._update_btn = QPushButton("Zkontrolovat teď")
+        self._update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._update_btn.setFixedHeight(32)
+        self._update_btn.setStyleSheet(
+            """
+            QPushButton {
+                color: #3a3550;
+                background: rgba(255, 255, 255, 220);
+                border: none;
+                border-radius: 8px;
+                font-size: 13px;
+                font-weight: 600;
+            }
+            QPushButton:hover { background: white; }
+            QPushButton:disabled { color: rgba(80,80,90,160); background: rgba(255,255,255,120); }
+            """
+        )
+        self._update_btn.clicked.connect(self._check_update_now)
+        layout.addWidget(self._update_btn)
+        self._update_status = QLabel("")
+        self._update_status.setWordWrap(True)
+        self._update_status.setStyleSheet(
+            "color: rgba(255,255,255,180); font-size: 12px; background: transparent;"
+        )
+        layout.addWidget(self._update_status)
         layout.addWidget(self._plain_label("Barva"))
         layout.addLayout(self._build_colors())
         layout.addWidget(self._plain_label("Průhlednost"))
@@ -2892,6 +2992,16 @@ class SettingsWindow(QWidget):
         self._style_color_buttons()
         self._input_fx.setChecked(bool(settings.get("input_fx", True)))
         self._show_cursor.setChecked(bool(settings.get("show_cursor", True)))
+        if hasattr(self, "_always_on_top"):
+            self._always_on_top.setChecked(bool(settings.get("always_on_top", True)))
+        if hasattr(self, "_update_enabled"):
+            self._update_enabled.setChecked(bool(settings.get("update_enabled", True)))
+        if hasattr(self, "_update_token"):
+            self._update_token.setText(str(settings.get("update_github_token") or ""))
+        if hasattr(self, "_update_version"):
+            self._update_version.setText(f"Verze {APP_VERSION}")
+        if hasattr(self, "_update_status"):
+            self._update_status.setText("")
         style = str(settings.get("input_fx_style") or "flash")
         found = self._input_fx_style.findData(style)
         self._input_fx_style.setCurrentIndex(found if found >= 0 else 0)
@@ -2965,6 +3075,26 @@ class SettingsWindow(QWidget):
         self._rd_prepare_status.setText("Připravuji RustDesk…")
         self._owner.start_rustdesk_prepare(password)
 
+    def _check_update_now(self):
+        if hasattr(self, "_update_btn"):
+            self._update_btn.setEnabled(False)
+        if hasattr(self, "_update_status"):
+            self._update_status.setText("Kontroluji…")
+        # Ulož zap/vyp + token hned, ať background checker vidí stav.
+        if hasattr(self, "_update_enabled"):
+            self._owner.settings["update_enabled"] = self._update_enabled.isChecked()
+        if hasattr(self, "_update_token"):
+            self._owner.settings["update_github_token"] = (
+                self._update_token.text().strip()[:200]
+            )
+        self._owner.start_update_check(force=True)
+
+    def set_update_status(self, text: str):
+        if hasattr(self, "_update_status"):
+            self._update_status.setText(str(text or ""))
+        if hasattr(self, "_update_btn"):
+            self._update_btn.setEnabled(True)
+
     def set_prepare_status(self, text: str):
         if hasattr(self, "_rd_prepare_status"):
             self._rd_prepare_status.setText(str(text or ""))
@@ -3022,6 +3152,12 @@ class SettingsWindow(QWidget):
         settings["colors"] = dict(self._draft_colors)
         settings["input_fx"] = self._input_fx.isChecked()
         settings["show_cursor"] = self._show_cursor.isChecked()
+        if hasattr(self, "_always_on_top"):
+            settings["always_on_top"] = self._always_on_top.isChecked()
+        if hasattr(self, "_update_enabled"):
+            settings["update_enabled"] = self._update_enabled.isChecked()
+        if hasattr(self, "_update_token"):
+            settings["update_github_token"] = self._update_token.text().strip()[:200]
         settings["input_fx_style"] = str(
             self._input_fx_style.currentData() or "flash"
         )
@@ -3071,6 +3207,7 @@ class SettingsWindow(QWidget):
         save_settings(settings)
         self._owner.rebuild_devices()
         self._owner.apply_theme()
+        self._owner.apply_window_behavior()
         self._owner._refresh_input_captions()
         self._owner.announce_rustdesk()
 
@@ -3175,6 +3312,9 @@ class VibeWindow(QWidget):
         self._sync_bridge.prepare_done.connect(
             self._on_rd_prepare_done, Qt.ConnectionType.QueuedConnection
         )
+        self._sync_bridge.update_status.connect(
+            self._on_update_status, Qt.ConnectionType.QueuedConnection
+        )
         self._input_sync = input_sync.InputSync(
             on_active=lambda token, code: self._sync_bridge.active.emit(token, int(code)),
             on_rd=lambda payload: self._sync_bridge.rd.emit(payload),
@@ -3183,8 +3323,16 @@ class VibeWindow(QWidget):
         self._rd_announce_timer.setInterval(30_000)
         self._rd_announce_timer.timeout.connect(self.announce_rustdesk)
 
-        self.setWindowTitle("")
-        self.setWindowFlags(_window_flags())
+        self.setWindowTitle(APP_NAME)
+        self.setWindowIcon(_app_icon())
+        self._force_quit = False
+        self._tray: QSystemTrayIcon | None = None
+        self.setWindowFlags(
+            _window_flags(
+                always_on_top=bool(self.settings.get("always_on_top", True)),
+                tray_tool=(sys.platform == "win32"),
+            )
+        )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
         self.setStyleSheet("QWidget { background-color: transparent; }")
@@ -3218,6 +3366,22 @@ class VibeWindow(QWidget):
             print(f"Input sync: {error}")
         self._rd_announce_timer.start()
         QTimer.singleShot(800, self.announce_rustdesk)
+        # Mac/Win host: ať RD přijímá i bez ručně otevřeného okna.
+        QTimer.singleShot(1200, self._ensure_rustdesk_host_online)
+        if sys.platform == "win32":
+            self._setup_tray()
+        if sys.platform in ("win32", "darwin"):
+            update_check.start_background_checker(
+                APP_VERSION,
+                enabled_getter=lambda: bool(self.settings.get("update_enabled", True)),
+                repo_getter=lambda: str(
+                    self.settings.get("update_repo") or update_check.DEFAULT_REPO
+                ),
+                token_getter=lambda: str(
+                    self.settings.get("update_github_token") or ""
+                ),
+                on_status=lambda msg: self._sync_bridge.update_status.emit(str(msg)),
+            )
 
     def _build_header(self) -> QHBoxLayout:
         header = QHBoxLayout()
@@ -3322,6 +3486,70 @@ class VibeWindow(QWidget):
         self.update()
         if self._settings_window is not None:
             self._settings_window.refresh_theme()
+
+    def apply_window_behavior(self):
+        """Obnov always-on-top / tray flags po změně nastavení."""
+        aot = bool(self.settings.get("always_on_top", True))
+        visible = self.isVisible()
+        self.setWindowFlags(
+            _window_flags(always_on_top=aot, tray_tool=(sys.platform == "win32"))
+        )
+        if visible:
+            self.show()
+            if sys.platform == "win32":
+                QTimer.singleShot(0, lambda: _enable_windows_glass(self))
+        if self._settings_window is not None:
+            sw_visible = self._settings_window.isVisible()
+            self._settings_window.setWindowFlags(
+                _window_flags(always_on_top=aot, tray_tool=(sys.platform == "win32"))
+            )
+            if sw_visible:
+                self._settings_window.show()
+
+    def _setup_tray(self):
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(_app_icon(), self)
+        tray.setToolTip(APP_NAME)
+        menu = QMenu()
+        act_show = QAction("Zobrazit", self)
+        act_show.triggered.connect(self.show_from_tray)
+        act_hide = QAction("Skrýt", self)
+        act_hide.triggered.connect(self.hide)
+        act_settings = QAction("Nastavení", self)
+        act_settings.triggered.connect(self.open_settings)
+        act_quit = QAction("Ukončit", self)
+        act_quit.triggered.connect(self.quit_app)
+        menu.addAction(act_show)
+        menu.addAction(act_hide)
+        menu.addAction(act_settings)
+        menu.addSeparator()
+        menu.addAction(act_quit)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._tray_activated)
+        tray.show()
+        self._tray = tray
+
+    def _tray_activated(self, reason):
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            if self.isVisible():
+                self.hide()
+            else:
+                self.show_from_tray()
+
+    def show_from_tray(self):
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        if sys.platform == "win32":
+            QTimer.singleShot(0, lambda: _enable_windows_glass(self))
+
+    def quit_app(self):
+        self._force_quit = True
+        self.close()
 
     def open_settings(self):
         if self._settings_window is None:
@@ -3458,10 +3686,11 @@ class VibeWindow(QWidget):
         self.BASE = QSize(width, height)
         self.HOVER = QSize(width + 16, height + 12)
         self._target = QSize(self.BASE)
-        self.setMinimumSize(0, 0)
-        self.setMaximumSize(16777215, 16777215)
-        self.setMinimumSize(self.BASE)
-        self.setMaximumSize(self.HOVER)
+        if self.minimumSize() != self.BASE or self.maximumSize() != self.HOVER:
+            self.setMinimumSize(0, 0)
+            self.setMaximumSize(16777215, 16777215)
+            self.setMinimumSize(self.BASE)
+            self.setMaximumSize(self.HOVER)
         if recenter or not self.isVisible():
             screen = QApplication.primaryScreen()
             area = screen.availableGeometry() if screen is not None else None
@@ -3472,6 +3701,10 @@ class VibeWindow(QWidget):
                 y = area.y() + (area.height() - height) // 2
         else:
             x, y = self.x(), self.y()
+        # Na Win setGeometry při stejné velikosti zbytečně bliká (DWM).
+        geo = self.geometry()
+        if geo.x() == x and geo.y() == y and geo.width() == width and geo.height() == height:
+            return
         self.setGeometry(x, y, width, height)
 
     def _animate_to(self, size: QSize):
@@ -3549,6 +3782,17 @@ class VibeWindow(QWidget):
         super().mouseReleaseEvent(event)
 
     def closeEvent(self, event):
+        # Windows: × / zavření = skrytí do tray, ne exit (Ukončit v tray menu).
+        if (
+            sys.platform == "win32"
+            and self._tray is not None
+            and not self._force_quit
+        ):
+            self.hide()
+            if self._settings_window is not None:
+                self._settings_window.hide()
+            event.ignore()
+            return
         if self._monitor_busy():
             self._monitor_task.wait(4000)
         for window in list(self._streams.values()):
@@ -3567,7 +3811,26 @@ class VibeWindow(QWidget):
             stream_rtc.get_runtime().stop()
         except Exception:
             pass
+        if self._tray is not None:
+            self._tray.hide()
         super().closeEvent(event)
+
+    def _ensure_rustdesk_host_online(self):
+        """Když je toto PC připravené jako RD host, spusť RD na pozadí."""
+        settings = self.settings
+        if not str(settings.get("rustdesk_local_id") or "").strip():
+            # I bez uloženého ID: pokud je RD nainstalovaný, drž server vzhůru.
+            if not rustdesk_bridge.rustdesk_installed():
+                return
+        import threading
+
+        def _worker():
+            try:
+                rustdesk_bridge.ensure_running()
+            except Exception as error:
+                print(f"RD host online: {error}")
+
+        threading.Thread(target=_worker, name="vibe-rd-online", daemon=True).start()
 
     def announce_rustdesk(self):
         """Pošli lokální RD ID + heslo ostatním Vibe na LAN."""
@@ -3609,6 +3872,29 @@ class VibeWindow(QWidget):
             self._sync_bridge.prepare_done.emit(result)
 
         threading.Thread(target=_worker, name="vibe-rd-prepare", daemon=True).start()
+
+    def start_update_check(self, *, force: bool = False):
+        import threading
+
+        def _worker():
+            def progress(msg: str):
+                self._sync_bridge.update_status.emit(str(msg))
+
+            result = update_check.run_check(
+                APP_VERSION,
+                repo=str(self.settings.get("update_repo") or update_check.DEFAULT_REPO),
+                token=str(self.settings.get("update_github_token") or ""),
+                enabled=bool(self.settings.get("update_enabled", True)),
+                force=force,
+                on_status=progress,
+            )
+            self._sync_bridge.update_status.emit(str(result.get("message") or ""))
+
+        threading.Thread(target=_worker, name="monitor-update-manual", daemon=True).start()
+
+    def _on_update_status(self, text: str):
+        if self._settings_window is not None:
+            self._settings_window.set_update_status(text)
 
     def _on_rd_prepare_status(self, text: str):
         if self._settings_window is not None:
@@ -4090,8 +4376,13 @@ def _prepare_windows_plugins():
     return
 
 
-def _window_flags():
-    flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+def _window_flags(*, always_on_top: bool = True, tray_tool: bool = False):
+    # Pozn.: Qt.Tool na Win způsobuje problikávání (z-order / aktivace).
+    # Skrytí z taskbaru dělá _hide_from_taskbar přes WS_EX_TOOLWINDOW.
+    del tray_tool  # zachováno v API kvůli volajícím
+    flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window
+    if always_on_top:
+        flags |= Qt.WindowType.WindowStaysOnTopHint
     if sys.platform != "win32":
         flags |= Qt.WindowType.NoDropShadowWindowHint
     return flags
@@ -4106,8 +4397,39 @@ def _stream_window_flags(always_on_top: bool = True):
     return flags
 
 
+def _hide_from_taskbar(widget) -> None:
+    """Windows: schovej z taskbaru bez Qt.Tool (ten bliká)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        user32 = ctypes.WinDLL("user32")
+        hwnd = int(widget.winId())
+        GWL_EXSTYLE = -20
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_APPWINDOW = 0x00040000
+        user32.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+        user32.SetWindowLongPtrW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_ssize_t,
+        ]
+        user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+        style = int(user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE))
+        style = (style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
+        user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style)
+    except Exception:
+        return
+
+
 def _enable_windows_glass(widget):
-    """Na Windows jinak zůstane průhledné okno neviditelné."""
+    """Na Windows jinak zůstane průhledné okno neviditelné.
+
+    Nikdy nevolat ShowWindow(SW_RESTORE) / SetForegroundWindow — to způsobovalo
+    pravidelné probliknutí okna.
+    """
     try:
         import ctypes
 
@@ -4148,10 +4470,9 @@ def _enable_windows_glass(widget):
         user32.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
         user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
         style = user32.GetWindowLongPtrW(hwnd, -20)
+        # WS_EX_LAYERED pro průhlednost — bez ShowWindow/SetForegroundWindow.
         user32.SetWindowLongPtrW(hwnd, -20, style | 0x00080000)
-
-        user32.ShowWindow(hwnd, 9)
-        user32.SetForegroundWindow(hwnd)
+        _hide_from_taskbar(widget)
     except Exception:
         return
 
@@ -4160,6 +4481,12 @@ def main():
     _prepare_windows_plugins()
     _unhide_qt_plugins()
     app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setOrganizationName(APP_NAME)
+    app.setWindowIcon(_app_icon())
+    if sys.platform == "win32":
+        # Zavření okna ≠ exit — app žije v tray.
+        app.setQuitOnLastWindowClosed(False)
     if sys.platform == "darwin":
         app.setFont(QFont(".AppleSystemUIFont", 13))
     elif sys.platform == "win32":
