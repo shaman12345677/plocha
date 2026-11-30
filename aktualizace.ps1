@@ -28,8 +28,8 @@ if (-not (Test-Path -LiteralPath $Cil)) {
     exit 1
 }
 
-# Dej app chvili na zavreni po spusteni skriptu.
-Start-Sleep -Seconds 2
+# Dej app chvili na gracefull exit (Monitor vola quit az po startu tohoto skriptu).
+Start-Sleep -Seconds 3
 
 $procName = [System.IO.Path]::GetFileNameWithoutExtension($Exe)
 Log "Stopping processes: $procName"
@@ -42,13 +42,16 @@ Get-Process -Name $procName -ErrorAction SilentlyContinue | ForEach-Object {
     }
 }
 
-# Pockej az se uvolni DLL.
-for ($i = 0; $i -lt 20; $i++) {
+# Pockej az se uvolni DLL (az 15 s).
+for ($i = 0; $i -lt 30; $i++) {
     $still = Get-Process -Name $procName -ErrorAction SilentlyContinue
     if (-not $still) { break }
     Start-Sleep -Milliseconds 500
 }
 Start-Sleep -Seconds 1
+if (Get-Process -Name $procName -ErrorAction SilentlyContinue) {
+    Log "WARNING: $procName stale bezi — copy muze selhat"
+}
 
 $exclude = @(
     "settings.json",

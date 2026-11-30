@@ -315,6 +315,33 @@ def _restart_hint(target: Path) -> str:
     return ""
 
 
+def _spawn_windows_updater(script: Path, payload: Path, target: Path, work: Path) -> None:
+    """Spusť aktualizace.ps1 odděleně od Monitor.exe (přežije exit rodiče).
+
+    Přímý Popen + DETACHED_PROCESS/CREATE_NO_WINDOW na Win často nespustí
+    PowerShell vůbec — app pak napíše „restartuje“ a nic se neděje.
+    Spolehlivý vzor: .bat + os.startfile (ShellExecute).
+    """
+    script = script.resolve()
+    payload = payload.resolve()
+    target = target.resolve()
+    bat = work / "run_monitor_update.bat"
+    lines = [
+        "@echo off",
+        "rem Monitor self-update launcher",
+        (
+            "powershell.exe -NoProfile -ExecutionPolicy Bypass "
+            "-WindowStyle Hidden "
+            f'-File "{script}" '
+            f'-Zdroj "{payload}" '
+            f'-Cil "{target}" '
+            '-Exe "Monitor.exe"'
+        ),
+    ]
+    bat.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+    os.startfile(str(bat))  # type: ignore[attr-defined]
+
+
 def apply_update(
     zip_url: str,
     *,
@@ -355,28 +382,9 @@ def apply_update(
                 shutil.copy2(bundled, script)
             else:
                 raise RuntimeError("V zipu chybí aktualizace.ps1.")
-        cmd = [
-            "powershell",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(script),
-            "-Zdroj",
-            str(payload),
-            "-Cil",
-            str(target),
-            "-Exe",
-            "Monitor.exe",
-        ]
-        subprocess.Popen(
-            cmd,
-            cwd=str(payload),
-            close_fds=True,
-            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            | getattr(subprocess, "DETACHED_PROCESS", 0)
-            | getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        # Popen+DETACHED/CREATE_NO_WINDOW často nespustí PS vůbec.
+        # .bat + os.startfile (ShellExecute) přežije exit Monitor.exe.
+        _spawn_windows_updater(script, payload, target, work)
         return
 
     # macOS — source i budoucí Monitor.app / onedir build
@@ -486,6 +494,7 @@ def start_background_checker(
     repo_getter: Callable[[], str] | None = None,
     token_getter: Callable[[], str] | None = None,
     on_status: StatusCb | None = None,
+    on_updating: Callable[[], None] | None = None,
     startup_delay_sec: float = 45.0,
     interval_sec: float = 86_400.0,
 ) -> None:
@@ -495,7 +504,7 @@ def start_background_checker(
         time.sleep(max(5.0, startup_delay_sec))
         while True:
             try:
-                run_check(
+                result = run_check(
                     current_version,
                     repo=(repo_getter() if repo_getter else DEFAULT_REPO),
                     token=(token_getter() if token_getter else ""),
@@ -503,6 +512,12 @@ def start_background_checker(
                     force=False,
                     on_status=on_status,
                 )
+                if (
+                    isinstance(result, dict)
+                    and result.get("state") == "updating"
+                    and on_updating is not None
+                ):
+                    on_updating()
             except Exception:
                 pass
             time.sleep(max(3600.0, interval_sec))

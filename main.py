@@ -242,7 +242,7 @@ from PyQt6.QtWidgets import (
 )
 
 APP_NAME = "Monitor"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 
 STREAM_SIZE = QSize(720, 405)
 STREAM_EDGE = 6
@@ -956,6 +956,7 @@ class _InputSyncBridge(QObject):
     prepare_status = pyqtSignal(str)
     prepare_done = pyqtSignal(object)
     update_status = pyqtSignal(str)
+    update_restart = pyqtSignal()
 
 
 class _StreamBridge(QObject):
@@ -3316,6 +3317,9 @@ class VibeWindow(QWidget):
         self._sync_bridge.update_status.connect(
             self._on_update_status, Qt.ConnectionType.QueuedConnection
         )
+        self._sync_bridge.update_restart.connect(
+            self._quit_for_update, Qt.ConnectionType.QueuedConnection
+        )
         self._input_sync = input_sync.InputSync(
             on_active=lambda token, code: self._sync_bridge.active.emit(token, int(code)),
             on_rd=lambda payload: self._sync_bridge.rd.emit(payload),
@@ -3385,6 +3389,7 @@ class VibeWindow(QWidget):
                     self.settings.get("update_github_token") or ""
                 ),
                 on_status=lambda msg: self._sync_bridge.update_status.emit(str(msg)),
+                on_updating=lambda: self._sync_bridge.update_restart.emit(),
             )
 
     def _build_header(self) -> QHBoxLayout:
@@ -3926,12 +3931,20 @@ class VibeWindow(QWidget):
                 on_status=progress,
             )
             self._sync_bridge.update_status.emit(str(result.get("message") or ""))
+            if isinstance(result, dict) and result.get("state") == "updating":
+                self._sync_bridge.update_restart.emit()
 
         threading.Thread(target=_worker, name="monitor-update-manual", daemon=True).start()
 
     def _on_update_status(self, text: str):
         if self._settings_window is not None:
             self._settings_window.set_update_status(text)
+
+    def _quit_for_update(self):
+        """Po spuštění aktualizace.ps1 ukonči app, ať se uvolní DLL a skript doběhne."""
+        self._sync_bridge.update_status.emit("Restartuji…")
+        # Krátká prodleva, ať stihne ShellExecute otevřít .bat.
+        QTimer.singleShot(700, self.quit_app)
 
     def _on_rd_prepare_status(self, text: str):
         if self._settings_window is not None:
