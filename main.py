@@ -539,16 +539,18 @@ def _gear_icon() -> QIcon:
 
 
 def _app_icon() -> QIcon:
-    """Ikona aplikace (PNG / ICO vedle zdrojů)."""
+    """Ikona aplikace (PNG ostřejší v UI; ICO/ICNS pro exe / Dock)."""
     for name in (
-        "monitor-app.ico",
-        "assets/monitor-app.ico",
         "monitor-app.png",
         "assets/monitor-app.png",
-        "vibe.ico",
-        "assets/vibe.ico",
+        "monitor-app.ico",
+        "assets/monitor-app.ico",
+        "monitor-app.icns",
+        "assets/monitor-app.icns",
         "vibe.png",
         "assets/vibe.png",
+        "vibe.ico",
+        "assets/vibe.ico",
     ):
         path = _resource_path(name)
         if path.is_file():

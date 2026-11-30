@@ -54,8 +54,10 @@ for asset in (
     "settings.json",
     "monitor-app.png",
     "monitor-app.ico",
+    "monitor-app.icns",
     "vibe.png",
     "vibe.ico",
+    "vibe.icns",
     "aktualizace.ps1",
 ):
     path = spec_dir / asset
@@ -63,7 +65,15 @@ for asset in (
         datas.append((str(path), "."))
 assets_dir = spec_dir / "assets"
 if assets_dir.is_dir():
-    for asset in ("monitor-app.png", "monitor-app.ico", "vibe.png", "vibe.ico"):
+    for asset in (
+        "monitor-app.png",
+        "monitor-app.ico",
+        "monitor-app.icns",
+        "vibe.png",
+        "vibe.ico",
+        "vibe.icns",
+        "obrazek_bez_pozadi.png",
+    ):
         path = assets_dir / asset
         if path.is_file():
             datas.append((str(path), "assets"))
@@ -84,11 +94,30 @@ a = Analysis(
 pyz = PYZ(a.pure)
 
 # Bez konzole — chyby jdou do vibe-crash.log (pyi_rth_vibe.py).
-_icon = spec_dir / "monitor-app.ico"
-if not _icon.is_file():
-    _icon = spec_dir / "vibe.ico"
-if not _icon.is_file():
-    _icon = spec_dir / "assets" / "monitor-app.ico"
+# Win: .ico · Mac: .icns (fallback .ico/.png).
+import sys as _sys
+
+_icon = None
+_icon_candidates = []
+if _sys.platform == "darwin":
+    _icon_candidates = [
+        spec_dir / "monitor-app.icns",
+        spec_dir / "assets" / "monitor-app.icns",
+        spec_dir / "vibe.icns",
+        spec_dir / "monitor-app.ico",
+        spec_dir / "assets" / "monitor-app.ico",
+    ]
+else:
+    _icon_candidates = [
+        spec_dir / "monitor-app.ico",
+        spec_dir / "assets" / "monitor-app.ico",
+        spec_dir / "vibe.ico",
+        spec_dir / "assets" / "vibe.ico",
+    ]
+for _cand in _icon_candidates:
+    if _cand.is_file():
+        _icon = _cand
+        break
 
 exe = EXE(
     pyz,

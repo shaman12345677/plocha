@@ -81,7 +81,7 @@ jobs:
             stream_control.py stream_rtc.py stream_log.py desktop_capture.py \
             monitors.py mouse_bridge.py mouse_keyboard_bridge.py mouse_receiver.py \
             requirements.txt aktualizace.sh aktualizace.ps1 spustit.command \
-            RUSTDESK.txt monitor.png monitor-app.png monitor-app.ico vibe.png vibe.ico
+            RUSTDESK.txt monitor.png monitor-app.png monitor-app.ico monitor-app.icns vibe.png vibe.ico vibe.icns
           do
             if [ -f "$f" ] && [ ! -e "$STAGE/$f" ]; then cp "$f" "$STAGE/"; fi
           done

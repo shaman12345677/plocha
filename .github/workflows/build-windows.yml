@@ -13,6 +13,9 @@ on:
       - "rustdesk_bridge.py"
       - "monitor-app.ico"
       - "monitor-app.png"
+      - "monitor-app.icns"
+      - "assets/monitor-app.*"
+      - "assets/obrazek_bez_pozadi.png"
       - ".github/workflows/build-windows.yml"
 
 jobs:
