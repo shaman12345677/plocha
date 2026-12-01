@@ -18,6 +18,7 @@ Log "=== Update start ==="
 Log "Zdroj=$Zdroj"
 Log "Cil=$Cil"
 Log "Exe=$Exe"
+Log "PID=$PID User=$env:USERNAME"
 
 if (-not (Test-Path -LiteralPath $Zdroj)) {
     Log "Zdroj neexistuje"
@@ -28,8 +29,8 @@ if (-not (Test-Path -LiteralPath $Cil)) {
     exit 1
 }
 
-# Dej app chvili na gracefull exit (Monitor vola quit az po startu tohoto skriptu).
-Start-Sleep -Seconds 3
+# Dej app cas na quit + breakaway updateru (Drive/job). Drive 5 s.
+Start-Sleep -Seconds 5
 
 $procName = [System.IO.Path]::GetFileNameWithoutExtension($Exe)
 Log "Stopping processes: $procName (vcetne stromu)"
@@ -84,42 +85,64 @@ function Copy-WithRetry([string]$from, [string]$to) {
     return $false
 }
 
-Log "Copying files..."
-Get-ChildItem -LiteralPath $Zdroj -Force | ForEach-Object {
-    $name = $_.Name
-    if ($exclude -contains $name) {
-        Log "Skip $name"
-        return
+Log "Copying files (robocopy preferred)..."
+$robocopyOk = $false
+$robo = Get-Command robocopy.exe -ErrorAction SilentlyContinue
+if ($null -ne $robo) {
+    # /E all subdirs, /R:2 /W:1 retries, /NFL /NDL quieter, /XD exclude dirs none
+    # Exit codes 0-7 = success for robocopy
+    $roboArgs = @(
+        $Zdroj, $Cil, "/E", "/R:3", "/W:2", "/NFL", "/NDL", "/NJH", "/NJS",
+        "/XF"
+    ) + $exclude
+    Log "robocopy $($roboArgs -join ' ')"
+    $p = Start-Process -FilePath "robocopy.exe" -ArgumentList $roboArgs -Wait -PassThru -WindowStyle Hidden
+    $rc = $p.ExitCode
+    Log "robocopy exit=$rc"
+    if ($rc -ge 0 -and $rc -le 7) {
+        $robocopyOk = $true
+        Log "robocopy OK"
+    } else {
+        Log "robocopy failed — fallback Copy-Item"
     }
-    $dest = Join-Path $Cil $name
-    if ($_.PSIsContainer) {
-        if (-not (Test-Path -LiteralPath $dest)) {
-            New-Item -ItemType Directory -Force -Path $dest | Out-Null
+}
+
+if (-not $robocopyOk) {
+    Get-ChildItem -LiteralPath $Zdroj -Force | ForEach-Object {
+        $name = $_.Name
+        if ($exclude -contains $name) {
+            Log "Skip $name"
+            return
         }
-        try {
-            Copy-Item -LiteralPath $_.FullName -Destination $Cil -Recurse -Force -ErrorAction Stop
-            Log "OK dir $name"
-        } catch {
-            Log "FAIL dir $name : $_"
-            # Fallback: soubor po souboru
-            Get-ChildItem -LiteralPath $_.FullName -Recurse -File | ForEach-Object {
-                $rel = $_.FullName.Substring($Zdroj.Length).TrimStart('\', '/')
-                if ($exclude -contains [System.IO.Path]::GetFileName($rel)) { return }
-                $targetFile = Join-Path $Cil $rel
-                $parent = Split-Path -Parent $targetFile
-                if (-not (Test-Path -LiteralPath $parent)) {
-                    New-Item -ItemType Directory -Force -Path $parent | Out-Null
-                }
-                if (-not (Copy-WithRetry $_.FullName $targetFile)) {
-                    Log "FAIL file $rel"
+        $dest = Join-Path $Cil $name
+        if ($_.PSIsContainer) {
+            if (-not (Test-Path -LiteralPath $dest)) {
+                New-Item -ItemType Directory -Force -Path $dest | Out-Null
+            }
+            try {
+                Copy-Item -LiteralPath $_.FullName -Destination $Cil -Recurse -Force -ErrorAction Stop
+                Log "OK dir $name"
+            } catch {
+                Log "FAIL dir $name : $_"
+                Get-ChildItem -LiteralPath $_.FullName -Recurse -File | ForEach-Object {
+                    $rel = $_.FullName.Substring($Zdroj.Length).TrimStart('\', '/')
+                    if ($exclude -contains [System.IO.Path]::GetFileName($rel)) { return }
+                    $targetFile = Join-Path $Cil $rel
+                    $parent = Split-Path -Parent $targetFile
+                    if (-not (Test-Path -LiteralPath $parent)) {
+                        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+                    }
+                    if (-not (Copy-WithRetry $_.FullName $targetFile)) {
+                        Log "FAIL file $rel"
+                    }
                 }
             }
-        }
-    } else {
-        if (-not (Copy-WithRetry $_.FullName $dest)) {
-            Log "FAIL file $name"
         } else {
-            Log "OK file $name"
+            if (-not (Copy-WithRetry $_.FullName $dest)) {
+                Log "FAIL file $name"
+            } else {
+                Log "OK file $name"
+            }
         }
     }
 }

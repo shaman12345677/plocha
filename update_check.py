@@ -326,30 +326,99 @@ def _restart_hint(target: Path) -> str:
 
 
 def _spawn_windows_updater(script: Path, payload: Path, target: Path, work: Path) -> None:
-    """Spusť aktualizace.ps1 odděleně od Monitor.exe (přežije exit rodiče).
+    """Spusť aktualizace.ps1 tak, aby přežila exit Monitor.exe.
 
-    Přímý Popen + DETACHED_PROCESS/CREATE_NO_WINDOW na Win často nespustí
-    PowerShell vůbec — app pak napíše „restartuje“ a nic se neděje.
-    Spolehlivý vzor: .bat + os.startfile (ShellExecute).
+    Problém: temp + os.startfile často skončí s procesem (job object) →
+    „Restartuji…“ a žádné soubory. Proto:
+      1) zkopíruj payload do %LOCALAPPDATA%\\Monitor\\update-run
+      2) spusť cmd/powershell s CREATE_BREAKAWAY_FROM_JOB | DETACHED
     """
     script = script.resolve()
     payload = payload.resolve()
     target = target.resolve()
-    bat = work / "run_monitor_update.bat"
+
+    local_root = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "Monitor"
+    staging = local_root / "update-run"
+    try:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        staging = Path(work) / "update-run"
+        staging.mkdir(parents=True, exist_ok=True)
+
+    staged_payload = staging / "payload"
+    if staged_payload.exists():
+        shutil.rmtree(staged_payload, ignore_errors=True)
+    shutil.copytree(payload, staged_payload)
+    staged_script = staged_payload / "aktualizace.ps1"
+    if not staged_script.is_file():
+        shutil.copy2(script, staged_script)
+
+    launcher_log = local_root / "update-launcher.log"
+    bat = staging / "run_monitor_update.bat"
+    # cmd.exe /c start → nový strom mimo Monitor job
+    ps_cmd = (
+        "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden "
+        f'-File "{staged_script}" '
+        f'-Zdroj "{staged_payload}" '
+        f'-Cil "{target}" '
+        '-Exe "Monitor.exe"'
+    )
     lines = [
         "@echo off",
-        "rem Monitor self-update launcher",
-        (
-            "powershell.exe -NoProfile -ExecutionPolicy Bypass "
-            "-WindowStyle Hidden "
-            f'-File "{script}" '
-            f'-Zdroj "{payload}" '
-            f'-Cil "{target}" '
-            '-Exe "Monitor.exe"'
-        ),
+        "setlocal",
+        f'echo %DATE% %TIME% launcher start>>"{launcher_log}"',
+        f'echo Zdroj={staged_payload}>>"{launcher_log}"',
+        f'echo Cil={target}>>"{launcher_log}"',
+        ps_cmd,
+        f'echo %DATE% %TIME% powershell exit=%ERRORLEVEL%>>"{launcher_log}"',
     ]
     bat.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
-    os.startfile(str(bat))  # type: ignore[attr-defined]
+
+    create_breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+    create_new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    flags_list = [
+        create_breakaway | detached | create_new_group | no_window,
+        detached | create_new_group | no_window,
+        no_window,
+        0,
+    ]
+    started = False
+    last_error: Exception | None = None
+    for flags in flags_list:
+        try:
+            # start "" — oddělené od rodiče; /min ať nebliká konzole
+            subprocess.Popen(
+                ["cmd.exe", "/c", "start", "", "/min", str(bat)],
+                cwd=str(staging),
+                creationflags=flags,
+                close_fds=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            started = True
+            break
+        except Exception as error:
+            last_error = error
+            continue
+    if not started:
+        try:
+            os.startfile(str(bat))  # type: ignore[attr-defined]
+            started = True
+        except Exception as error:
+            last_error = error
+    if not started:
+        raise RuntimeError(f"Nepodařilo se spustit Windows updater: {last_error}")
+    try:
+        launcher_log.parent.mkdir(parents=True, exist_ok=True)
+        with launcher_log.open("a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  spawned bat={bat}\n")
+    except OSError:
+        pass
 
 
 def _asset_is_dmg(url: str, name: str = "") -> bool:

@@ -243,7 +243,7 @@ from PyQt6.QtWidgets import (
 )
 
 APP_NAME = "Monitor"
-APP_VERSION = "1.0.8"
+APP_VERSION = "1.0.9"
 
 STREAM_SIZE = QSize(720, 405)
 STREAM_EDGE = 6
@@ -4148,12 +4148,17 @@ class VibeWindow(QWidget):
             self._settings_window.set_update_status(text)
 
     def _quit_for_update(self):
-        """Po spuštění aktualizace.ps1 ukonči app, ať se uvolní DLL a skript doběhne."""
+        """Po spuštění updateru ukonči app, ať se uvolní DLL.
+
+        Na Win nespěchat s os._exit — zabíjí job a dřív zabíjel i update skript.
+        Nejdřív graceful quit; hard exit až jako pojistka po delší době.
+        """
         self._sync_bridge.update_status.emit("Restartuji…")
-        # Krátká prodleva, ať stihne ShellExecute otevřít .bat.
-        QTimer.singleShot(700, self.quit_app)
-        # Když Qt/vlákna visí, tvrdé ukončení — jinak updater nemůže přepsat exe.
-        QTimer.singleShot(4500, lambda: os._exit(0))
+        # Dej cmd/start + powershell čas se odpojit od našeho process jobu.
+        delay_quit_ms = 2000 if sys.platform == "win32" else 700
+        hard_exit_ms = 20000 if sys.platform == "win32" else 4500
+        QTimer.singleShot(delay_quit_ms, self.quit_app)
+        QTimer.singleShot(hard_exit_ms, lambda: os._exit(0))
 
     def _on_rd_prepare_status(self, text: str):
         if self._settings_window is not None:
