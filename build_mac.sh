@@ -238,14 +238,26 @@ xcrun stapler validate "$DMG_PATH"
 DEST_DMG="$ROOT/dist-mac/$DMG_NAME"
 mkdir -p "$ROOT/dist-mac"
 cp -f "$DMG_PATH" "$DEST_DMG"
+# Alias se „signed“ — auto-update skóruje i tento název, ale preferuje macos-*.dmg.
+cp -f "$DMG_PATH" "$ROOT/dist-mac/Monitor-${VERSION}-signed.dmg"
+
+# Distribuční zip (ditto = symlinky Frameworks OK). Kořen: Monitor.app + aktualizace.sh.
+ZIP_NAME="Monitor-${VERSION}-macos-${ARCH_TAG}.zip"
+DEST_ZIP="$ROOT/dist-mac/$ZIP_NAME"
+rm -f "$DEST_ZIP"
+# Bez --keepParent → Monitor.app a skripty přímo v kořeni zipu (ne složka stage/).
+cp -f "$ROOT/aktualizace.sh" "$STAGE/aktualizace.sh"
+chmod +x "$STAGE/aktualizace.sh"
+ditto -c -k "$STAGE" "$DEST_ZIP"
 
 echo
 echo "Hotovo."
 echo "  App:  $APP"
 echo "  DMG:  $DMG_PATH"
 echo "  Copy: $DEST_DMG"
+echo "  Zip:  $DEST_ZIP"
 echo "  Bundle ID: $BUNDLE_ID · Team: $TEAM_ID"
 echo
 echo "Nahraj na GitHub Release:"
-echo "  gh release upload v${VERSION} \"$DEST_DMG\" --clobber"
-echo "  # nebo nový tag: gh release create v${VERSION} \"$DEST_DMG\""
+echo "  gh release create v${VERSION} \"$DEST_DMG\" \"$DEST_ZIP\" --title \"Monitor ${VERSION}\" --notes \"Mac: preferuj DMG (oprava symlinků po zip update).\""
+echo "  # nebo: gh release upload v${VERSION} \"$DEST_DMG\" \"$DEST_ZIP\" --clobber"

@@ -243,7 +243,7 @@ from PyQt6.QtWidgets import (
 )
 
 APP_NAME = "Monitor"
-APP_VERSION = "1.0.9"
+APP_VERSION = "1.0.11"
 
 STREAM_SIZE = QSize(720, 405)
 STREAM_EDGE = 6
@@ -305,15 +305,49 @@ ACCENTS = ("#7AA2FF", "#3DDC97", "#C084FC", "#F0A202", "#F07178")
 
 # Pevné pořadí slotů napříč všemi PC — LAN sync mapuje podle indexu.
 CANONICAL_PC_NAMES = ("Admin-Pc", "Mac-Mini", "MacBook")
+# Tovární síť / RustDesk (Admin-Pc → Mac-Mini → MacBook).
+DEFAULT_RD_PASSWORD = "Shaman239181"
+DEFAULT_RD_KEY = "F9eOaBTeT2ClRM8Lk+kbsSHlzfVlAsUJgmwFB39gbE8="
+DEFAULT_DEVICE_HOSTS = ("10.0.2.12", "10.0.2.192", "10.0.2.24")
+DEFAULT_DEVICE_RD_IDS = ("522318033", "373121269", "446568046")
+DEFAULT_GH_TOKEN = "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"
 
 DEFAULT_SETTINGS = {
     "accent": ACCENTS[0],
     "transparency": 0.28,
     "devices": [
-        {"name": CANONICAL_PC_NAMES[0], "host": "", "online": True},
-        {"name": CANONICAL_PC_NAMES[1], "host": "", "online": True},
-        {"name": CANONICAL_PC_NAMES[2], "host": "", "online": True},
+        {
+            "name": CANONICAL_PC_NAMES[0],
+            "host": DEFAULT_DEVICE_HOSTS[0],
+            "online": True,
+            "rustdesk_id": DEFAULT_DEVICE_RD_IDS[0],
+            "rustdesk_password": DEFAULT_RD_PASSWORD,
+            "stream": "rustdesk",
+        },
+        {
+            "name": CANONICAL_PC_NAMES[1],
+            "host": DEFAULT_DEVICE_HOSTS[1],
+            "online": True,
+            "rustdesk_id": DEFAULT_DEVICE_RD_IDS[1],
+            "rustdesk_password": DEFAULT_RD_PASSWORD,
+            "stream": "rustdesk",
+        },
+        {
+            "name": CANONICAL_PC_NAMES[2],
+            "host": DEFAULT_DEVICE_HOSTS[2],
+            "online": True,
+            "rustdesk_id": DEFAULT_DEVICE_RD_IDS[2],
+            "rustdesk_password": DEFAULT_RD_PASSWORD,
+            "stream": "rustdesk",
+        },
     ],
+    "rustdesk_id_server": "10.0.2.201:21116",
+    "rustdesk_relay_server": "10.0.2.201:21117",
+    "rustdesk_key": DEFAULT_RD_KEY,
+    "rustdesk_host_password": DEFAULT_RD_PASSWORD,
+    "update_github_token": DEFAULT_GH_TOKEN,
+    "update_repo": "shaman12345677/plocha",
+    "update_enabled": True,
 }
 
 
@@ -371,6 +405,18 @@ def load_settings() -> dict:
     # Nejdřív načti pcs (vstupy), pak vynucené kanonické názvy/pořadí.
     loaded_pcs = _load_pcs(data.get("pcs"), raw_devices)
     devices, pcs = _normalize_device_slots(raw_devices, loaded_pcs)
+    # Doplň prázdné host/ID/heslo z továrních hodnot (obrázek / LAN).
+    for index, device in enumerate(devices):
+        if not isinstance(device, dict):
+            continue
+        if not str(device.get("host") or "").strip() and index < len(DEFAULT_DEVICE_HOSTS):
+            device["host"] = DEFAULT_DEVICE_HOSTS[index]
+        if not str(device.get("rustdesk_id") or "").strip() and index < len(DEFAULT_DEVICE_RD_IDS):
+            device["rustdesk_id"] = DEFAULT_DEVICE_RD_IDS[index]
+        if not str(device.get("rustdesk_password") or "").strip():
+            device["rustdesk_password"] = DEFAULT_RD_PASSWORD
+        if not str(device.get("stream") or "").strip() and device.get("rustdesk_id"):
+            device["stream"] = "rustdesk"
     settings = {
         "accent": data.get("accent", DEFAULT_SETTINGS["accent"]),
         "transparency": float(data.get("transparency", DEFAULT_SETTINGS["transparency"])),
@@ -384,19 +430,27 @@ def load_settings() -> dict:
         "input_fx": bool(data["input_fx"]) if "input_fx" in data else True,
         "show_cursor": bool(data["show_cursor"]) if "show_cursor" in data else True,
         "input_fx_style": str(data.get("input_fx_style") or "flash"),
-        "rustdesk_host_password": str(data.get("rustdesk_host_password") or ""),
+        "rustdesk_host_password": str(
+            data.get("rustdesk_host_password") or DEFAULT_RD_PASSWORD
+        ),
         "rustdesk_local_id": str(data.get("rustdesk_local_id") or ""),
         "rustdesk_id_server": str(
-            data.get("rustdesk_id_server") or rustdesk_bridge.DEFAULT_ID_SERVER
+            data.get("rustdesk_id_server")
+            or DEFAULT_SETTINGS["rustdesk_id_server"]
+            or rustdesk_bridge.DEFAULT_ID_SERVER
         )[:120],
         "rustdesk_relay_server": str(
-            data.get("rustdesk_relay_server") or rustdesk_bridge.DEFAULT_RELAY_SERVER
+            data.get("rustdesk_relay_server")
+            or DEFAULT_SETTINGS["rustdesk_relay_server"]
+            or rustdesk_bridge.DEFAULT_RELAY_SERVER
         )[:120],
-        "rustdesk_key": str(data.get("rustdesk_key") or "")[:200],
+        "rustdesk_key": str(data.get("rustdesk_key") or DEFAULT_RD_KEY)[:200],
         "always_on_top": bool(data["always_on_top"]) if "always_on_top" in data else True,
         "update_enabled": bool(data["update_enabled"]) if "update_enabled" in data else True,
-        "update_repo": str(data.get("update_repo") or "shaman12345677/plocha"),
-        "update_github_token": str(data.get("update_github_token") or ""),
+        "update_repo": str(data.get("update_repo") or DEFAULT_SETTINGS["update_repo"]),
+        "update_github_token": str(
+            data.get("update_github_token") or DEFAULT_GH_TOKEN
+        ),
     }
     if settings["accent"] not in ACCENTS:
         settings["accent"] = ACCENTS[0]
@@ -3413,6 +3467,19 @@ class VibeWindow(QWidget):
     def __init__(self):
         super().__init__()
         self.settings = load_settings()
+        # GH token soubor vedle exe — auto-update privátního repa i bez UI.
+        try:
+            token = str(self.settings.get("update_github_token") or DEFAULT_GH_TOKEN).strip()
+            token_path = Path(sys.executable).resolve().parent / "update_token.txt"
+            if getattr(sys, "frozen", False) and token:
+                if not token_path.is_file() or not token_path.read_text(encoding="utf-8").strip():
+                    token_path.write_text(token + "\n", encoding="utf-8")
+            elif token and not (Path(__file__).resolve().parent / "update_token.txt").is_file():
+                (Path(__file__).resolve().parent / "update_token.txt").write_text(
+                    token + "\n", encoding="utf-8"
+                )
+        except OSError:
+            pass
         self._dragging = False
         self._drag_offset = None
         self._glass_ready = False
@@ -4155,8 +4222,9 @@ class VibeWindow(QWidget):
         """
         self._sync_bridge.update_status.emit("Restartuji…")
         # Dej cmd/start + powershell čas se odpojit od našeho process jobu.
-        delay_quit_ms = 2000 if sys.platform == "win32" else 700
-        hard_exit_ms = 20000 if sys.platform == "win32" else 4500
+        # Win: VBS/schtasks musí stihnout naběhnout dřív, než zmizí job.
+        delay_quit_ms = 4500 if sys.platform == "win32" else 700
+        hard_exit_ms = 25000 if sys.platform == "win32" else 4500
         QTimer.singleShot(delay_quit_ms, self.quit_app)
         QTimer.singleShot(hard_exit_ms, lambda: os._exit(0))
 

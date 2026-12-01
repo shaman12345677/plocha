@@ -69,8 +69,22 @@ if (Get-Process -Name $procName -ErrorAction SilentlyContinue) {
 $exclude = @(
     "settings.json",
     "vibe-crash.log",
-    "update.log"
+    "update.log",
+    "update-launcher.log",
+    "update-run"
 )
+
+# Token z payloadu (privátní GH) — nenech starý prázdný soubor zablokovat update.
+$tokenSrc = Join-Path $Zdroj "update_token.txt"
+$tokenDst = Join-Path $Cil "update_token.txt"
+if (Test-Path -LiteralPath $tokenSrc) {
+    try {
+        Copy-Item -LiteralPath $tokenSrc -Destination $tokenDst -Force -ErrorAction Stop
+        Log "OK update_token.txt"
+    } catch {
+        Log "update_token copy warn: $_"
+    }
+}
 
 function Copy-WithRetry([string]$from, [string]$to) {
     for ($attempt = 1; $attempt -le 8; $attempt++) {

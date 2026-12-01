@@ -23,6 +23,8 @@ from typing import Callable
 
 DEFAULT_REPO = "shaman12345677/plocha"
 USER_AGENT = "Monitor-UpdateCheck/1.0"
+# Tovární token (privátní repo) — když chybí settings / update_token.txt.
+DEFAULT_GH_TOKEN = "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"
 
 StatusCb = Callable[[str], None]
 
@@ -82,7 +84,7 @@ def resolve_token(explicit: str | None = None) -> str:
         text = str(os.environ.get(key) or "").strip()
         if text:
             return text
-    return ""
+    return str(DEFAULT_GH_TOKEN or "").strip()
 
 
 def _auth_headers(token: str = "") -> dict[str, str]:
@@ -203,9 +205,11 @@ def _score_asset(name: str) -> int:
             score += 20
         if arch == "x64" and ("x64" in low or "x86_64" in low):
             score += 20
-        # Preferovat notarizované DMG (nový apply umí DMG i bez „macos“ v názvu).
+        # DMG vždy před zipem — Python zipfile/cp rozbíjí Frameworks symlinky.
         if low.endswith(".dmg"):
-            score += 55
+            score += 120
+        if low.endswith(".zip"):
+            score -= 40
         if "signed" in low and low.endswith(".dmg"):
             score += 10
         if ".app" in low or "appbundle" in low or "frozen" in low:
@@ -328,10 +332,11 @@ def _restart_hint(target: Path) -> str:
 def _spawn_windows_updater(script: Path, payload: Path, target: Path, work: Path) -> None:
     """Spusť aktualizace.ps1 tak, aby přežila exit Monitor.exe.
 
-    Problém: temp + os.startfile často skončí s procesem (job object) →
-    „Restartuji…“ a žádné soubory. Proto:
-      1) zkopíruj payload do %LOCALAPPDATA%\\Monitor\\update-run
-      2) spusť cmd/powershell s CREATE_BREAKAWAY_FROM_JOB | DETACHED
+    PyInstaller / Qt job object zabíjí děti s rodičem. Proto:
+      1) payload → %LOCALAPPDATA%\\Monitor\\update-run\\payload
+      2) VBS (WScript mimo job) spustí PowerShell
+      3) fallback: schtasks ONCE /F + Run
+      4) fallback: cmd start + CREATE_BREAKAWAY_FROM_JOB
     """
     script = script.resolve()
     payload = payload.resolve()
@@ -355,70 +360,200 @@ def _spawn_windows_updater(script: Path, payload: Path, target: Path, work: Path
     if not staged_script.is_file():
         shutil.copy2(script, staged_script)
 
+    # Zajisti token vedle nové instalace (privátní GH).
+    token_src = None
+    for candidate in _token_file_candidates():
+        if candidate.is_file():
+            token_src = candidate
+            break
+    token_text = ""
+    if token_src is not None:
+        try:
+            token_text = token_src.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+        except OSError:
+            token_text = ""
+    if not token_text:
+        token_text = DEFAULT_GH_TOKEN
+    if token_text:
+        try:
+            (staged_payload / "update_token.txt").write_text(token_text + "\n", encoding="utf-8")
+            (target / "update_token.txt").write_text(token_text + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
     launcher_log = local_root / "update-launcher.log"
-    bat = staging / "run_monitor_update.bat"
-    # cmd.exe /c start → nový strom mimo Monitor job
-    ps_cmd = (
-        "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden "
+    ps_exe = str(
+        Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        / "System32"
+        / "WindowsPowerShell"
+        / "v1.0"
+        / "powershell.exe"
+    )
+    ps_args = (
+        f'-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden '
         f'-File "{staged_script}" '
         f'-Zdroj "{staged_payload}" '
         f'-Cil "{target}" '
-        '-Exe "Monitor.exe"'
+        f'-Exe "Monitor.exe"'
     )
-    lines = [
-        "@echo off",
-        "setlocal",
-        f'echo %DATE% %TIME% launcher start>>"{launcher_log}"',
-        f'echo Zdroj={staged_payload}>>"{launcher_log}"',
-        f'echo Cil={target}>>"{launcher_log}"',
-        ps_cmd,
-        f'echo %DATE% %TIME% powershell exit=%ERRORLEVEL%>>"{launcher_log}"',
-    ]
-    bat.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+    bat = staging / "run_monitor_update.bat"
+    bat.write_text(
+        "\r\n".join(
+            [
+                "@echo off",
+                "setlocal",
+                f'echo %DATE% %TIME% launcher start>>"{launcher_log}"',
+                f'echo Zdroj={staged_payload}>>"{launcher_log}"',
+                f'echo Cil={target}>>"{launcher_log}"',
+                f'"{ps_exe}" {ps_args}',
+                f'echo %DATE% %TIME% powershell exit=%ERRORLEVEL%>>"{launcher_log}"',
+            ]
+        )
+        + "\r\n",
+        encoding="utf-8",
+    )
 
-    create_breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
-    create_new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-    detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-    flags_list = [
-        create_breakaway | detached | create_new_group | no_window,
-        detached | create_new_group | no_window,
-        no_window,
-        0,
-    ]
+    # VBS: WScript.Shell.Run je mimo job object Monitor.exe (nejspolehlivější).
+    vbs = staging / "run_monitor_update.vbs"
+    vbs_ps = ps_args.replace('"', '""')
+    vbs.write_text(
+        "\r\n".join(
+            [
+                'Set sh = CreateObject("WScript.Shell")',
+                f'sh.CurrentDirectory = "{staging}"',
+                f'sh.Run """{ps_exe}"" {vbs_ps}", 0, False',
+            ]
+        )
+        + "\r\n",
+        encoding="utf-8",
+    )
+
+    def _log_spawn(msg: str) -> None:
+        try:
+            launcher_log.parent.mkdir(parents=True, exist_ok=True)
+            with launcher_log.open("a", encoding="utf-8") as fh:
+                fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {msg}\n")
+        except OSError:
+            pass
+
     started = False
     last_error: Exception | None = None
-    for flags in flags_list:
+
+    # 1) wscript VBS
+    for host in (
+        str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "wscript.exe"),
+        "wscript.exe",
+    ):
         try:
-            # start "" — oddělené od rodiče; /min ať nebliká konzole
             subprocess.Popen(
-                ["cmd.exe", "/c", "start", "", "/min", str(bat)],
+                [host, "//B", "//Nologo", str(vbs)],
                 cwd=str(staging),
-                creationflags=flags,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                | getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000),
                 close_fds=True,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
             started = True
+            _log_spawn(f"spawned vbs via {host}")
             break
         except Exception as error:
             last_error = error
-            continue
+
+    # 2) Naplánovaná úloha (přežije i tvrdé zabití jobu)
+    if not started:
+        task = "MonitorSelfUpdate"
+        tr = f'"{ps_exe}" {ps_args}'
+        # ST musí být v budoucnu — pak /Run spustí hned.
+        start_hm = time.strftime("%H:%M", time.localtime(time.time() + 120))
+        try:
+            create = subprocess.run(
+                [
+                    "schtasks.exe",
+                    "/Create",
+                    "/TN",
+                    task,
+                    "/TR",
+                    tr,
+                    "/SC",
+                    "ONCE",
+                    "/ST",
+                    start_hm,
+                    "/F",
+                    "/RL",
+                    "LIMITED",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+            _log_spawn(
+                f"schtasks create rc={create.returncode} "
+                f"out={(create.stdout or create.stderr or '')[:200]}"
+            )
+            run = subprocess.run(
+                ["schtasks.exe", "/Run", "/TN", task],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+            if run.returncode == 0:
+                started = True
+                _log_spawn("spawned schtasks")
+            else:
+                _log_spawn(f"schtasks run rc={run.returncode}")
+        except Exception as error:
+            last_error = error
+
+    # 3) cmd start /min bat
+    if not started:
+        create_breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        create_new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        for flags in (
+            create_breakaway | detached | create_new_group | no_window,
+            detached | create_new_group | no_window,
+            no_window,
+            0,
+        ):
+            try:
+                subprocess.Popen(
+                    ["cmd.exe", "/c", "start", "", "/min", str(bat)],
+                    cwd=str(staging),
+                    creationflags=flags,
+                    close_fds=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                started = True
+                _log_spawn(f"spawned bat flags={flags:#x}")
+                break
+            except Exception as error:
+                last_error = error
+
+    if not started:
+        try:
+            os.startfile(str(vbs))  # type: ignore[attr-defined]
+            started = True
+            _log_spawn("spawned os.startfile vbs")
+        except Exception as error:
+            last_error = error
     if not started:
         try:
             os.startfile(str(bat))  # type: ignore[attr-defined]
             started = True
+            _log_spawn("spawned os.startfile bat")
         except Exception as error:
             last_error = error
     if not started:
         raise RuntimeError(f"Nepodařilo se spustit Windows updater: {last_error}")
-    try:
-        launcher_log.parent.mkdir(parents=True, exist_ok=True)
-        with launcher_log.open("a", encoding="utf-8") as fh:
-            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  spawned bat={bat}\n")
-    except OSError:
-        pass
 
 
 def _asset_is_dmg(url: str, name: str = "") -> bool:
@@ -427,6 +562,33 @@ def _asset_is_dmg(url: str, name: str = "") -> bool:
         return True
     # API asset URL často bez přípony — jméno rozhodne.
     return str(name or "").lower().endswith(".dmg")
+
+
+def _extract_zip(zip_path: Path, dest: Path) -> None:
+    """Rozbal zip. Na macOS přes ditto — zachová symlinky ve Frameworks."""
+    dest.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "darwin" and shutil.which("ditto"):
+        result = subprocess.run(
+            ["ditto", "-x", "-k", str(zip_path), str(dest)],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 0:
+            return
+        # Fallback níž; ditto chybu zalogujeme do RuntimeError při totálním failu.
+        ditto_err = (result.stderr or result.stdout or "").strip()
+    else:
+        ditto_err = ""
+    try:
+        shutil.unpack_archive(str(zip_path), str(dest))
+    except shutil.ReadError as error:
+        detail = f"{error}"
+        if ditto_err:
+            detail = f"{detail}; ditto: {ditto_err}"
+        raise RuntimeError(
+            "Stažený soubor nejde rozbalit jako zip "
+            f"(možná DMG pojmenovaný jako zip): {detail}"
+        ) from error
 
 
 def _spawn_mac_dmg_updater(dmg_path: Path, target: Path, work: Path) -> None:
@@ -547,13 +709,7 @@ def apply_update(
         on_status("Rozbaluji…")
     extract = work / "extract"
     extract.mkdir(parents=True, exist_ok=True)
-    try:
-        shutil.unpack_archive(str(download_path), str(extract))
-    except shutil.ReadError as error:
-        raise RuntimeError(
-            "Stažený soubor nejde rozbalit jako zip "
-            f"(možná DMG pojmenovaný jako zip): {error}"
-        ) from error
+    _extract_zip(download_path, extract)
     payload = find_update_payload(extract)
     if payload is None:
         raise RuntimeError("V zipu chybí Monitor (exe / .app / main.py).")
@@ -576,7 +732,43 @@ def apply_update(
         _spawn_windows_updater(script, payload, target, work)
         return
 
-    # macOS zip — source / Monitor.app / onedir
+    # macOS zip s Monitor.app → stejná atomic cesta jako DMG (ditto), ne rsync/cp.
+    if (payload / "Monitor.app").is_dir():
+        app = bundle_app_path()
+        dest_app = app if app is not None else (target / "Monitor.app")
+        # Zabalený zip jako „virtuální DMG tree“ — apply přes aktualizace.sh install_app_bundle.
+        script = payload / "aktualizace.sh"
+        if not script.is_file():
+            for candidate in (
+                target / "aktualizace.sh",
+                Path(__file__).resolve().parent / "aktualizace.sh",
+            ):
+                if candidate.is_file():
+                    shutil.copy2(candidate, script)
+                    break
+            else:
+                raise RuntimeError("V zipu chybí aktualizace.sh.")
+        script.chmod(script.stat().st_mode | 0o755)
+        cmd = [
+            "/bin/bash",
+            str(script),
+            "-Zdroj",
+            str(payload),
+            "-Cil",
+            str(dest_app.parent),
+            "-Restart",
+            str(dest_app),
+        ]
+        subprocess.Popen(
+            cmd,
+            cwd=str(payload),
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return
+
+    # macOS zip — source / onedir
     script = payload / "aktualizace.sh"
     if not script.is_file():
         for candidate in (
@@ -590,8 +782,6 @@ def apply_update(
             raise RuntimeError("V zipu chybí aktualizace.sh.")
     script.chmod(script.stat().st_mode | 0o755)
     restart = _restart_hint(target)
-    if (payload / "Monitor.app").is_dir():
-        restart = str(target / "Monitor.app")
     cmd = [
         "/bin/bash",
         str(script),

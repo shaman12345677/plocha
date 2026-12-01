@@ -1,5 +1,6 @@
 #!/bin/bash
-# Monitor self-update (macOS) — stejný princip jako aktualizace.ps1 na Windows.
+# Monitor self-update (macOS).
+# Pro Monitor.app: atomic ditto replace (rsync/cp rozbiji symlinky + podpis).
 set -u
 
 ZDROJ=""
@@ -38,12 +39,10 @@ if [[ ! -d "$ZDROJ" || ! -d "$CIL" ]]; then
 fi
 
 # Dej app chvili na ukonceni.
-sleep 2
+sleep 3
 
-# Zabij bezici Monitor / stare Vibe (ne cele Python ekosystem).
 pkill -f "/Monitor.app/Contents/MacOS/Monitor" 2>/dev/null || true
 pkill -f "/Monitor/Monitor$" 2>/dev/null || true
-# Dev / spustit.command: main.py z teto slozky
 pkill -f "$CIL/main.py" 2>/dev/null || true
 sleep 1
 
@@ -72,19 +71,83 @@ should_skip() {
   return 1
 }
 
-log "Copying..."
-# Prefer rsync, fallback cp
-if command -v rsync >/dev/null 2>&1; then
-  RSYNC_EX=()
-  for item in "${EXCLUDE[@]}"; do
-    RSYNC_EX+=(--exclude "$item")
-  done
-  # Bez --delete: nesmazat .venv / lokalni data mimo zip.
-  if rsync -a --exclude "settings.json" "${RSYNC_EX[@]}" "$ZDROJ"/ "$CIL"/ >>"$LOG" 2>&1; then
-    log "rsync OK"
+install_app_bundle() {
+  local src_app="$1"
+  local dest_app="$2"
+  local parent
+  parent="$(dirname "$dest_app")"
+  mkdir -p "$parent"
+  local tmp="${dest_app}.updating"
+  rm -rf "$tmp"
+  log "ditto $src_app -> $tmp"
+  if command -v ditto >/dev/null 2>&1; then
+    if ! ditto "$src_app" "$tmp" >>"$LOG" 2>&1; then
+      log "ditto failed"
+      rm -rf "$tmp"
+      return 1
+    fi
   else
-    log "rsync failed, trying cp"
-    # Bez --delete pri fallbacku
+    if ! cp -R "$src_app" "$tmp" >>"$LOG" 2>&1; then
+      log "cp -R failed"
+      rm -rf "$tmp"
+      return 1
+    fi
+  fi
+  rm -rf "$dest_app"
+  mv "$tmp" "$dest_app"
+  chmod -R u+x "$dest_app/Contents/MacOS" 2>/dev/null || true
+  xattr -dr com.apple.quarantine "$dest_app" 2>/dev/null || true
+  xattr -dr com.apple.provenance "$dest_app" 2>/dev/null || true
+  log "Installed app bundle $dest_app"
+  return 0
+}
+
+log "Copying..."
+
+# 1) Preferuj cely Monitor.app (zip/DMG payload)
+if [[ -d "$ZDROJ/Monitor.app" ]]; then
+  DEST_APP="$CIL/Monitor.app"
+  if [[ "$CIL" == *.app ]]; then
+    DEST_APP="$CIL"
+  fi
+  if ! install_app_bundle "$ZDROJ/Monitor.app" "$DEST_APP"; then
+    log "FAIL app bundle install"
+    exit 1
+  fi
+  # Vedlejsi skripty vedle .app (pokud cil je parent)
+  if [[ "$DEST_APP" != "$CIL" ]]; then
+    for extra in aktualizace.sh spustit.command; do
+      if [[ -f "$ZDROJ/$extra" ]]; then
+        cp -f "$ZDROJ/$extra" "$CIL/$extra"
+        chmod +x "$CIL/$extra" 2>/dev/null || true
+        log "OK $extra"
+      fi
+    done
+  fi
+else
+  # 2) Source / onedir tree — rsync/cp bez merge do .app
+  if command -v rsync >/dev/null 2>&1; then
+    RSYNC_EX=()
+    for item in "${EXCLUDE[@]}"; do
+      RSYNC_EX+=(--exclude "$item")
+    done
+    if rsync -a "${RSYNC_EX[@]}" "$ZDROJ"/ "$CIL"/ >>"$LOG" 2>&1; then
+      log "rsync OK"
+    else
+      log "rsync failed, trying cp"
+      shopt -s dotglob nullglob
+      for path in "$ZDROJ"/*; do
+        name="$(basename "$path")"
+        if should_skip "$name"; then
+          log "Skip $name"
+          continue
+        fi
+        rm -rf "$CIL/$name"
+        cp -R "$path" "$CIL/$name"
+        log "OK $name"
+      done
+    fi
+  else
     shopt -s dotglob nullglob
     for path in "$ZDROJ"/*; do
       name="$(basename "$path")"
@@ -97,28 +160,15 @@ if command -v rsync >/dev/null 2>&1; then
       log "OK $name"
     done
   fi
-else
-  shopt -s dotglob nullglob
-  for path in "$ZDROJ"/*; do
-    name="$(basename "$path")"
-    if should_skip "$name"; then
-      log "Skip $name"
-      continue
-    fi
-    rm -rf "$CIL/$name"
-    cp -R "$path" "$CIL/$name"
-    log "OK $name"
-  done
-fi
-
-chmod +x "$CIL/aktualizace.sh" 2>/dev/null || true
-chmod +x "$CIL/spustit.command" 2>/dev/null || true
-# Binary v onedir / .app
-if [[ -d "$CIL/Monitor.app" ]]; then
-  chmod -R u+x "$CIL/Monitor.app/Contents/MacOS" 2>/dev/null || true
-fi
-if [[ -x "$CIL/Monitor" ]]; then
-  chmod +x "$CIL/Monitor"
+  chmod +x "$CIL/aktualizace.sh" 2>/dev/null || true
+  chmod +x "$CIL/spustit.command" 2>/dev/null || true
+  if [[ -d "$CIL/Monitor.app" ]]; then
+    chmod -R u+x "$CIL/Monitor.app/Contents/MacOS" 2>/dev/null || true
+    xattr -dr com.apple.quarantine "$CIL/Monitor.app" 2>/dev/null || true
+  fi
+  if [[ -x "$CIL/Monitor" ]]; then
+    chmod +x "$CIL/Monitor"
+  fi
 fi
 
 sleep 1
@@ -128,7 +178,7 @@ start_app() {
     log "Starting $RESTART"
     if [[ "$RESTART" == *.command || "$RESTART" == *.sh ]]; then
       nohup bash "$RESTART" >/dev/null 2>&1 &
-    elif [[ "$RESTART" == *.app || -d "$RESTART" && "$RESTART" == *.app ]]; then
+    elif [[ "$RESTART" == *.app ]] || [[ -d "$RESTART" && "$RESTART" == *.app ]]; then
       open "$RESTART"
     else
       nohup "$RESTART" >/dev/null 2>&1 &
@@ -138,6 +188,11 @@ start_app() {
   if [[ -d "$CIL/Monitor.app" ]]; then
     log "open Monitor.app"
     open "$CIL/Monitor.app"
+    return
+  fi
+  if [[ "$CIL" == *.app && -d "$CIL" ]]; then
+    log "open $CIL"
+    open "$CIL"
     return
   fi
   if [[ -x "$CIL/Monitor" ]]; then

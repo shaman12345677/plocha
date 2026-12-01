@@ -550,6 +550,7 @@ def set_permanent_password(password: str, exe: Path | None = None) -> None:
 # Synology RustDesk Server (hbbs/hbbr) — výchozí LAN.
 DEFAULT_ID_SERVER = "10.0.2.201:21116"
 DEFAULT_RELAY_SERVER = "10.0.2.201:21117"
+DEFAULT_KEY = "F9eOaBTeT2ClRM8Lk+kbsSHlzfVlAsUJgmwFB39gbE8="
 
 
 def _toml_escape(value: str) -> str:
