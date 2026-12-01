@@ -105,6 +105,8 @@ echo "==> Kopíruji zdroj do $WORK (mimo Documents)"
 rsync -a \
   --exclude '.venv/' \
   --exclude '.venv.nosync/' \
+  --exclude '.venv.nosync.*/' \
+  --exclude '.venv.nosync.*' \
   --exclude '.venv-win/' \
   --exclude 'venv/' \
   --exclude 'dist/' \
