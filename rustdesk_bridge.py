@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -546,6 +547,221 @@ def set_permanent_password(password: str, exe: Path | None = None) -> None:
     raise RuntimeError("Nastavení hesla RD: jen Windows a Mac.")
 
 
+# Synology RustDesk Server (hbbs/hbbr) — výchozí LAN.
+DEFAULT_ID_SERVER = "10.0.2.201:21116"
+DEFAULT_RELAY_SERVER = "10.0.2.201:21117"
+
+
+def _toml_escape(value: str) -> str:
+    return str(value or "").replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _set_toml_key(text: str, key: str, value: str, *, section: str | None = None) -> str:
+    """Nastav key = 'value' v TOML (volitelně pod [section]). Zachová zbytek souboru."""
+    line = f"{key} = '{_toml_escape(value)}'"
+    body = text or ""
+    if section:
+        header = f"[{section}]"
+        if header not in body:
+            body = body.rstrip() + ("\n\n" if body.strip() else "") + header + "\n" + line + "\n"
+            return body
+        before, rest = body.split(header, 1)
+        # rest začíná za headerem — najdi konec sekce (další [) nebo EOF
+        nl = rest.find("\n")
+        head_line = rest[: nl + 1] if nl >= 0 else "\n"
+        remainder = rest[nl + 1 :] if nl >= 0 else ""
+        next_sec = remainder.find("\n[")
+        if next_sec >= 0:
+            sec_body, after = remainder[: next_sec + 1], remainder[next_sec + 1 :]
+        else:
+            sec_body, after = remainder, ""
+        pattern = re.compile(rf"(?m)^\s*{re.escape(key)}\s*=\s*.*$")
+        if pattern.search(sec_body):
+            sec_body = pattern.sub(line, sec_body, count=1)
+        else:
+            sec_body = sec_body.rstrip("\n") + "\n" + line + "\n"
+        return before + header + head_line + sec_body + after
+
+    pattern = re.compile(rf"(?m)^\s*{re.escape(key)}\s*=\s*.*$")
+    if pattern.search(body):
+        return pattern.sub(line, body, count=1)
+    # Top-level před první sekcí
+    if "\n[" in body:
+        pre, post = body.split("\n[", 1)
+        pre = pre.rstrip("\n") + "\n" + line + "\n"
+        return pre + "[" + post
+    return body.rstrip("\n") + "\n" + line + "\n"
+
+
+def _build_server_toml(existing: str, id_server: str, relay_server: str, key: str) -> str:
+    id_server = str(id_server or "").strip()
+    relay_server = str(relay_server or "").strip()
+    key = str(key or "").strip()
+    text = existing or ""
+    if id_server:
+        text = _set_toml_key(text, "rendezvous_server", id_server, section=None)
+        text = _set_toml_key(
+            text, "custom-rendezvous-server", id_server, section="options"
+        )
+    if relay_server:
+        text = _set_toml_key(text, "relay-server", relay_server, section="options")
+    if key:
+        text = _set_toml_key(text, "key", key, section="options")
+    return text if text.endswith("\n") else text + "\n"
+
+
+def rustdesk2_toml_paths() -> list[Path]:
+    """Cesty RustDesk2.toml, které musí mít stejný ID/relay/key (user + služba)."""
+    paths: list[Path] = []
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA") or ""
+        if appdata:
+            paths.append(Path(appdata) / "RustDesk" / "config" / "RustDesk2.toml")
+        paths.append(
+            Path(r"C:\Windows\ServiceProfiles\LocalService\AppData\Roaming")
+            / "RustDesk"
+            / "config"
+            / "RustDesk2.toml"
+        )
+    elif sys.platform == "darwin":
+        paths.append(
+            Path.home() / "Library" / "Preferences" / "com.carriez.RustDesk" / "RustDesk2.toml"
+        )
+        paths.append(
+            Path("/var/root/Library/Preferences/com.carriez.RustDesk/RustDesk2.toml")
+        )
+    return paths
+
+
+def configure_custom_server(
+    id_server: str,
+    relay_server: str = "",
+    key: str = "",
+    *,
+    progress: callable | None = None,
+) -> None:
+    """Nasměruj nainstalovaný RD na self-hosted Synology (hbbs/hbbr).
+
+    Zapisuje RustDesk2.toml (user + service profil), restartuje službu.
+    """
+    id_server = str(id_server or "").strip()
+    relay_server = str(relay_server or "").strip()
+    key = str(key or "").strip()
+    if not id_server:
+        raise ValueError("Chybí ID server (hbbs).")
+    if not relay_server:
+        # Stejný host, port 21117 — typické pro Synology balíček.
+        host = id_server.split(":")[0].strip()
+        relay_server = f"{host}:21117" if host else DEFAULT_RELAY_SERVER
+
+    def _p(msg: str) -> None:
+        if progress:
+            progress(msg)
+
+    paths = rustdesk2_toml_paths()
+    if not paths:
+        raise RuntimeError("Vlastní RD server: jen Windows a Mac.")
+
+    # Načti existující user config jako základ (pokud je).
+    base_text = ""
+    user_path = paths[0]
+    try:
+        if user_path.is_file():
+            base_text = user_path.read_text(encoding="utf-8")
+    except OSError:
+        base_text = ""
+    new_text = _build_server_toml(base_text, id_server, relay_server, key)
+
+    _p("Nastavuji Synology ID/Relay server…")
+
+    if sys.platform == "win32":
+        # Zastav službu → zapiš oba TOML → start. LocalService vyžaduje admin.
+        import base64
+
+        b64 = base64.b64encode(new_text.encode("utf-8")).decode("ascii")
+        targets = [str(p) for p in paths]
+        ps_targets = ",\n  ".join("'" + t.replace("'", "''") + "'" for t in targets)
+        ps_body = f"""$ErrorActionPreference = 'Continue'
+Stop-Service -Name 'Rustdesk' -Force -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 1
+$bytes = [Convert]::FromBase64String('{b64}')
+$text = [Text.Encoding]::UTF8.GetString($bytes)
+foreach ($path in @({ps_targets})) {{
+  $dir = Split-Path -Parent $path
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  [IO.File]::WriteAllText($path, $text)
+}}
+Start-Service -Name 'Rustdesk' -ErrorAction SilentlyContinue
+"""
+        script_path = cache_dir() / "rd-server-config.ps1"
+        script_path.write_text(ps_body, encoding="utf-8")
+        _elevated_win(
+            "powershell",
+            [
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script_path),
+            ],
+            wait=True,
+        )
+        # Doplň --config (plain host=,key= — RD přijme i nešifrované).
+        exe = find_rustdesk()
+        if exe is not None:
+            parts = [f"host={id_server}"]
+            if key:
+                parts.append(f"key={key}")
+            if relay_server:
+                parts.append(f"relay={relay_server}")
+            cfg = ",".join(parts)
+            try:
+                _elevated_win(str(exe), ["--config", cfg], wait=True)
+            except Exception:
+                pass
+        return
+
+    if sys.platform == "darwin":
+        import shlex
+
+        tmp = cache_dir() / "RustDesk2.toml"
+        tmp.write_text(new_text, encoding="utf-8")
+        user_dir = user_path.parent
+        user_dir.mkdir(parents=True, exist_ok=True)
+        user_path.write_text(new_text, encoding="utf-8")
+        root_path = paths[1]
+        script = f"""
+mkdir -p {shlex.quote(str(root_path.parent))}
+cp {shlex.quote(str(tmp))} {shlex.quote(str(user_path))}
+cp {shlex.quote(str(tmp))} {shlex.quote(str(root_path))}
+chmod 644 {shlex.quote(str(user_path))} {shlex.quote(str(root_path))} || true
+launchctl kickstart -k system/com.carriez.RustDesk_service 2>/dev/null || true
+killall service 2>/dev/null || true
+pkill -f 'RustDesk.app/Contents/MacOS/RustDesk' 2>/dev/null || true
+"""
+        _elevated_mac(script)
+        exe = find_rustdesk()
+        if exe is not None:
+            parts = [f"host={id_server}"]
+            if key:
+                parts.append(f"key={key}")
+            if relay_server:
+                parts.append(f"relay={relay_server}")
+            cfg = ",".join(parts)
+            try:
+                _elevated_mac(f"{shlex.quote(str(exe))} --config {shlex.quote(cfg)}")
+            except Exception:
+                pass
+        time.sleep(1.0)
+        try:
+            ensure_running(progress=progress)
+        except Exception:
+            pass
+        return
+
+    raise RuntimeError("Vlastní RD server: jen Windows a Mac.")
+
+
 def get_id(exe: Path | None = None, *, retries: int = 8) -> str:
     exe = exe or find_rustdesk()
     if exe is None:
@@ -571,14 +787,34 @@ def get_id(exe: Path | None = None, *, retries: int = 8) -> str:
 def prepare_host(
     password: str,
     progress: callable | None = None,
+    *,
+    id_server: str = "",
+    relay_server: str = "",
+    key: str = "",
 ) -> dict:
-    """Silent setup: install + service + password + get-id."""
+    """Silent setup: install + service + vlastní server + password + get-id."""
     password = str(password or "").strip()
     if not password:
         return {"ok": False, "id": "", "message": "Nejdřív vyplň společné RD heslo."}
+    id_server = str(id_server or "").strip() or DEFAULT_ID_SERVER
+    relay_server = str(relay_server or "").strip() or DEFAULT_RELAY_SERVER
+    key = str(key or "").strip()
     try:
         exe = ensure_installed(progress=progress)
         ensure_service(exe, progress=progress)
+        if progress:
+            progress("Nastavuji Synology server…")
+        try:
+            configure_custom_server(
+                id_server, relay_server, key, progress=progress
+            )
+        except Exception as server_err:
+            if not key:
+                # Bez klíče často selže šifrované spojení — neblokuj heslo/ID.
+                if progress:
+                    progress(f"Server config: {server_err}")
+            else:
+                raise
         if progress:
             progress("Nastavuji heslo…")
         set_permanent_password(password, exe)
@@ -595,11 +831,14 @@ def prepare_host(
             svc = " · služba OK" if mac_service_installed() else " · RD běží (zkontroluj Login Items)"
         elif sys.platform == "win32":
             svc = " · služba"
+        warn = "" if key else " · doplň Key (id_ed25519.pub)"
         return {
             "ok": True,
             "id": rd_id,
             "host": local_ipv4(),
-            "message": f"Hotovo · ID {rd_id}{svc}",
+            "id_server": id_server,
+            "relay_server": relay_server,
+            "message": f"Hotovo · ID {rd_id}{svc} · {id_server}{warn}",
         }
     except Exception as error:
         return {"ok": False, "id": "", "host": local_ipv4(), "message": str(error)}

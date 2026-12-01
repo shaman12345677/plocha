@@ -243,7 +243,7 @@ from PyQt6.QtWidgets import (
 )
 
 APP_NAME = "Monitor"
-APP_VERSION = "1.0.6"
+APP_VERSION = "1.0.7"
 
 STREAM_SIZE = QSize(720, 405)
 STREAM_EDGE = 6
@@ -303,15 +303,54 @@ if getattr(sys, "frozen", False):
 
 ACCENTS = ("#7AA2FF", "#3DDC97", "#C084FC", "#F0A202", "#F07178")
 
+# Pevné pořadí slotů napříč všemi PC — LAN sync mapuje podle indexu.
+CANONICAL_PC_NAMES = ("Admin-Pc", "Mac-Mini", "MacBook")
+
 DEFAULT_SETTINGS = {
     "accent": ACCENTS[0],
     "transparency": 0.28,
     "devices": [
-        {"name": "MacBook", "host": "10.0.2.24", "online": True},
-        {"name": "Windows PC", "host": "10.0.2.12", "online": True},
-        {"name": "AOC Ultrawide", "host": "místní displej", "online": True},
+        {"name": CANONICAL_PC_NAMES[0], "host": "", "online": True},
+        {"name": CANONICAL_PC_NAMES[1], "host": "", "online": True},
+        {"name": CANONICAL_PC_NAMES[2], "host": "", "online": True},
     ],
 }
+
+
+def _canonical_pc_name(index: int, current: str = "") -> str:
+    if 0 <= index < len(CANONICAL_PC_NAMES):
+        return CANONICAL_PC_NAMES[index]
+    text = str(current or "").strip()
+    return text[:40] if text else f"PC{index + 1}"
+
+
+def _normalize_device_slots(devices: list | None, pcs: list | None = None) -> tuple[list, list]:
+    """Vždy 3 sloty v pořadí Admin-Pc, Mac-Mini, MacBook."""
+    src_devices = list(devices) if isinstance(devices, list) else []
+    src_pcs = list(pcs) if isinstance(pcs, list) else []
+    out_devices: list = []
+    out_pcs: list = []
+    for index in range(3):
+        name = _canonical_pc_name(index)
+        device = (
+            dict(src_devices[index])
+            if index < len(src_devices) and isinstance(src_devices[index], dict)
+            else {"name": name, "host": "", "online": True}
+        )
+        device["name"] = name
+        device.setdefault("host", "")
+        device.setdefault("online", True)
+        out_devices.append(device)
+        pc = (
+            dict(src_pcs[index])
+            if index < len(src_pcs) and isinstance(src_pcs[index], dict)
+            else {"name": name, "input": None}
+        )
+        pc["name"] = name
+        if "input" not in pc:
+            pc["input"] = None
+        out_pcs.append(pc)
+    return out_devices, out_pcs
 
 
 def load_settings() -> dict:
@@ -322,28 +361,38 @@ def load_settings() -> dict:
             data = {}
     else:
         data = {}
-    devices = data.get("devices") or [dict(item) for item in DEFAULT_SETTINGS["devices"]]
-    if not isinstance(devices, list):
-        devices = [dict(item) for item in DEFAULT_SETTINGS["devices"]]
+    raw_devices = data.get("devices") or [dict(item) for item in DEFAULT_SETTINGS["devices"]]
+    if not isinstance(raw_devices, list):
+        raw_devices = [dict(item) for item in DEFAULT_SETTINGS["devices"]]
     try:
         this_pc = int(data.get("this_pc") or 0)
     except (TypeError, ValueError):
         this_pc = 0
+    # Nejdřív načti pcs (vstupy), pak vynucené kanonické názvy/pořadí.
+    loaded_pcs = _load_pcs(data.get("pcs"), raw_devices)
+    devices, pcs = _normalize_device_slots(raw_devices, loaded_pcs)
     settings = {
         "accent": data.get("accent", DEFAULT_SETTINGS["accent"]),
         "transparency": float(data.get("transparency", DEFAULT_SETTINGS["transparency"])),
         "devices": devices,
         "known_inputs": _load_known_inputs(data.get("known_inputs")),
         "input_names": _load_input_names(data.get("input_names")),
-        "pcs": _load_pcs(data.get("pcs"), devices),
+        "pcs": pcs,
         "this_pc": min(2, max(0, this_pc)),
-        "third_pc": bool(data["third_pc"]) if "third_pc" in data else len(devices) >= 3,
+        "third_pc": True,
         "colors": _load_colors(data.get("colors")),
         "input_fx": bool(data["input_fx"]) if "input_fx" in data else True,
         "show_cursor": bool(data["show_cursor"]) if "show_cursor" in data else True,
         "input_fx_style": str(data.get("input_fx_style") or "flash"),
         "rustdesk_host_password": str(data.get("rustdesk_host_password") or ""),
         "rustdesk_local_id": str(data.get("rustdesk_local_id") or ""),
+        "rustdesk_id_server": str(
+            data.get("rustdesk_id_server") or rustdesk_bridge.DEFAULT_ID_SERVER
+        )[:120],
+        "rustdesk_relay_server": str(
+            data.get("rustdesk_relay_server") or rustdesk_bridge.DEFAULT_RELAY_SERVER
+        )[:120],
+        "rustdesk_key": str(data.get("rustdesk_key") or "")[:200],
         "always_on_top": bool(data["always_on_top"]) if "always_on_top" in data else True,
         "update_enabled": bool(data["update_enabled"]) if "update_enabled" in data else True,
         "update_repo": str(data.get("update_repo") or "shaman12345677/plocha"),
@@ -2447,22 +2496,32 @@ class SettingsWindow(QWidget):
 
         self._this_pc = self._combo()
         layout.addWidget(self._form_row("Tento počítač", self._this_pc))
+        order_hint = QLabel("Pořadí vždy: Admin-Pc → Mac-Mini → MacBook (LAN sync podle slotu).")
+        order_hint.setWordWrap(True)
+        order_hint.setStyleSheet(
+            "color: rgba(255,255,255,180); font-size: 11px; background: transparent;"
+        )
+        layout.addWidget(order_hint)
         for index in range(3):
             if index == 2:
                 self._third = QCheckBox("Třetí počítač")
+                self._third.setChecked(True)
+                self._third.setEnabled(False)
                 self._third.setStyleSheet(
-                    "QCheckBox { color: white; background: transparent; font-size: 13px; spacing: 8px; }"
+                    "QCheckBox { color: rgba(255,255,255,160); background: transparent; font-size: 13px; spacing: 8px; }"
                 )
-                self._third.toggled.connect(self._third_toggled)
                 layout.addWidget(self._third)
             name = self._field()
-            name.editingFinished.connect(self._fill_this_pc)
+            name.setText(_canonical_pc_name(index))
+            name.setReadOnly(True)
             box = self._combo()
             box.currentIndexChanged.connect(lambda _i, slot=index: self._claim_input(slot))
             self._name_fields.append(name)
             self._input_boxes.append(box)
-            layout.addWidget(self._form_row(f"Název PC{index + 1}", name))
-            layout.addWidget(self._form_row(f"PC{index + 1} je na vstupu monitoru", box))
+            layout.addWidget(self._form_row(f"Název ({_canonical_pc_name(index)})", name))
+            layout.addWidget(
+                self._form_row(f"{_canonical_pc_name(index)} na vstupu monitoru", box)
+            )
         layout.addStretch(1)
         return page
 
@@ -2592,14 +2651,23 @@ class SettingsWindow(QWidget):
         layout.setSpacing(8)
         layout.addWidget(self._section("RUSTDESK HOST"))
         hint = QLabel(
-            "Společné heslo → Připravit tento PC (silent RD + služba). "
-            "ID/heslo se pošlou po LAN. Win: UAC · Mac: Accessibility."
+            "Synology hbbs/hbbr + Key (id_ed25519.pub) → společné heslo → "
+            "Připravit tento PC. ID/heslo po LAN. Win: UAC · Mac: admin."
         )
         hint.setWordWrap(True)
         hint.setStyleSheet(
             "color: rgba(255,255,255,180); font-size: 11px; background: transparent;"
         )
         layout.addWidget(hint)
+        self._rd_id_server = self._field()
+        self._rd_id_server.setPlaceholderText(rustdesk_bridge.DEFAULT_ID_SERVER)
+        layout.addWidget(self._form_row("ID server", self._rd_id_server))
+        self._rd_relay_server = self._field()
+        self._rd_relay_server.setPlaceholderText(rustdesk_bridge.DEFAULT_RELAY_SERVER)
+        layout.addWidget(self._form_row("Relay server", self._rd_relay_server))
+        self._rd_key = self._field()
+        self._rd_key.setPlaceholderText("veřejný klíč ze Synology id_ed25519.pub")
+        layout.addWidget(self._form_row("Key", self._rd_key))
         self._rd_host_password = self._field()
         self._rd_host_password.setPlaceholderText("společné RD heslo")
         self._rd_host_password.setEchoMode(QLineEdit.EchoMode.Password)
@@ -2971,6 +3039,22 @@ class SettingsWindow(QWidget):
             self._rd_host_password.setText(str(settings.get("rustdesk_host_password") or ""))
         if hasattr(self, "_rd_local_id"):
             self._rd_local_id.setText(str(settings.get("rustdesk_local_id") or ""))
+        if hasattr(self, "_rd_id_server"):
+            self._rd_id_server.setText(
+                str(
+                    settings.get("rustdesk_id_server")
+                    or rustdesk_bridge.DEFAULT_ID_SERVER
+                )
+            )
+        if hasattr(self, "_rd_relay_server"):
+            self._rd_relay_server.setText(
+                str(
+                    settings.get("rustdesk_relay_server")
+                    or rustdesk_bridge.DEFAULT_RELAY_SERVER
+                )
+            )
+        if hasattr(self, "_rd_key"):
+            self._rd_key.setText(str(settings.get("rustdesk_key") or ""))
         if hasattr(self, "_rd_prepare_status"):
             self._rd_prepare_status.setText("")
         self._slider.blockSignals(True)
@@ -3025,10 +3109,10 @@ class SettingsWindow(QWidget):
         self._this_pc.blockSignals(True)
         self._this_pc.clear()
         for index in range(3):
-            if index == 2 and not self._third.isChecked():
-                continue
-            name = self._name_fields[index].text().strip() or f"PC{index + 1}"
-            self._this_pc.addItem(f"{name} - PC{index + 1}", index)
+            name = _canonical_pc_name(index)
+            if index < len(self._name_fields):
+                self._name_fields[index].setText(name)
+            self._this_pc.addItem(f"{name} · slot {index + 1}", index)
         found = self._this_pc.findData(current)
         self._this_pc.setCurrentIndex(found if found >= 0 else 0)
         self._this_pc.blockSignals(False)
@@ -3040,7 +3124,10 @@ class SettingsWindow(QWidget):
         self._fill_this_pc()
 
     def _set_pc_enabled(self, index: int, enabled: bool):
-        self._name_fields[index].setEnabled(enabled)
+        # Názvy jsou pevné (Admin-Pc / Mac-Mini / MacBook) — vždy viditelné.
+        if index < len(self._name_fields):
+            self._name_fields[index].setText(_canonical_pc_name(index))
+            self._name_fields[index].setEnabled(True)
         self._input_boxes[index].setEnabled(enabled)
         if index < len(self._host_fields):
             self._host_fields[index].setEnabled(enabled)
@@ -3066,9 +3153,33 @@ class SettingsWindow(QWidget):
         if not password:
             self._rd_prepare_status.setText("Nejdřív vyplň společné RD heslo.")
             return
+        id_server = (
+            self._rd_id_server.text().strip()
+            if hasattr(self, "_rd_id_server")
+            else ""
+        ) or rustdesk_bridge.DEFAULT_ID_SERVER
+        relay_server = (
+            self._rd_relay_server.text().strip()
+            if hasattr(self, "_rd_relay_server")
+            else ""
+        ) or rustdesk_bridge.DEFAULT_RELAY_SERVER
+        key = self._rd_key.text().strip() if hasattr(self, "_rd_key") else ""
+        self._owner.settings["rustdesk_id_server"] = id_server[:120]
+        self._owner.settings["rustdesk_relay_server"] = relay_server[:120]
+        self._owner.settings["rustdesk_key"] = key[:200]
+        self._owner.settings["rustdesk_host_password"] = password[:128]
         self._rd_prepare_btn.setEnabled(False)
-        self._rd_prepare_status.setText("Připravuji RustDesk…")
-        self._owner.start_rustdesk_prepare(password)
+        self._rd_prepare_status.setText(
+            "Připravuji RustDesk…"
+            if key
+            else "Připravuji… (bez Key doplň id_ed25519.pub a spusť znovu)"
+        )
+        self._owner.start_rustdesk_prepare(
+            password,
+            id_server=id_server,
+            relay_server=relay_server,
+            key=key,
+        )
 
     def _check_update_now(self):
         if hasattr(self, "_update_btn"):
@@ -3136,11 +3247,16 @@ class SettingsWindow(QWidget):
         settings = self._owner.settings
         pcs = []
         for index in range(3):
-            name = self._name_fields[index].text().strip() or f"PC{index + 1}"
+            name = _canonical_pc_name(index)
             code = self._input_boxes[index].currentData()
-            pcs.append({"name": name[:40], "input": None if code is None or int(code) < 0 else int(code)})
+            pcs.append(
+                {
+                    "name": name,
+                    "input": None if code is None or int(code) < 0 else int(code),
+                }
+            )
         settings["pcs"] = pcs
-        settings["third_pc"] = self._third.isChecked()
+        settings["third_pc"] = True
         settings["this_pc"] = int(self._this_pc.currentData() or 0)
         settings["accent"] = self._draft_accent
         settings["transparency"] = self._slider.value() / 100
@@ -3164,6 +3280,18 @@ class SettingsWindow(QWidget):
         settings["rustdesk_host_password"] = host_pw
         if hasattr(self, "_rd_local_id"):
             settings["rustdesk_local_id"] = self._rd_local_id.text().strip()[:64]
+        if hasattr(self, "_rd_id_server"):
+            settings["rustdesk_id_server"] = (
+                self._rd_id_server.text().strip()[:120]
+                or rustdesk_bridge.DEFAULT_ID_SERVER
+            )
+        if hasattr(self, "_rd_relay_server"):
+            settings["rustdesk_relay_server"] = (
+                self._rd_relay_server.text().strip()[:120]
+                or rustdesk_bridge.DEFAULT_RELAY_SERVER
+            )
+        if hasattr(self, "_rd_key"):
+            settings["rustdesk_key"] = self._rd_key.text().strip()[:200]
         stream_control.set_input_options(
             show_cursor=settings["show_cursor"],
             input_fx=settings["input_fx"],
@@ -3171,10 +3299,14 @@ class SettingsWindow(QWidget):
         self._remember_theme()
         devices = settings.setdefault("devices", [])
         while len(devices) < 3:
-            devices.append({"name": f"PC{len(devices) + 1}", "host": "", "online": True})
+            devices.append(
+                {
+                    "name": _canonical_pc_name(len(devices)),
+                    "host": "",
+                    "online": True,
+                }
+            )
         for index, pc in enumerate(pcs):
-            if index == 2 and not settings["third_pc"]:
-                continue
             host = self._host_fields[index].text().strip()[:80]
             rd_id = ""
             rd_pw = ""
@@ -3185,7 +3317,7 @@ class SettingsWindow(QWidget):
             if not rd_pw and host_pw:
                 rd_pw = host_pw
             entry = {
-                "name": pc["name"],
+                "name": _canonical_pc_name(index),
                 "host": host,
                 "rustdesk_id": rd_id,
                 "rustdesk_password": rd_pw,
@@ -3199,6 +3331,9 @@ class SettingsWindow(QWidget):
                 devices[index].update(entry)
             else:
                 devices.append(entry)
+        devices, pcs_norm = _normalize_device_slots(devices, pcs)
+        settings["devices"] = devices
+        settings["pcs"] = pcs_norm
         save_settings(settings)
         self._owner.rebuild_devices()
         self._owner.apply_theme()
@@ -3881,42 +4016,108 @@ class VibeWindow(QWidget):
         threading.Thread(target=_worker, name="vibe-rd-online", daemon=True).start()
 
     def announce_rustdesk(self):
-        """Pošli lokální RD ID + heslo ostatním Vibe na LAN."""
+        """Pošli lokální RD + celý roster (3 PC) ostatním Monitorům na LAN."""
         settings = self.settings
+        devices, pcs = _normalize_device_slots(
+            settings.get("devices"), settings.get("pcs")
+        )
+        settings["devices"] = devices
+        settings["pcs"] = pcs
+        settings["third_pc"] = True
         rd_id = str(settings.get("rustdesk_local_id") or "").strip()
         password = str(settings.get("rustdesk_host_password") or "").strip()
-        if not rd_id:
-            return
         this_pc = int(settings.get("this_pc") or 0)
-        pcs = settings.get("pcs") or []
-        name = f"PC{this_pc + 1}"
-        if this_pc < len(pcs) and isinstance(pcs[this_pc], dict):
-            name = str(pcs[this_pc].get("name") or name)
+        name = _canonical_pc_name(this_pc)
         host = rustdesk_bridge.local_ipv4()
-        devices = settings.get("devices") or []
-        if this_pc < len(devices) and isinstance(devices[this_pc], dict):
-            # Ulož host IP u vlastního slotu, ať ostatní umí matchovat.
-            if host and not str(devices[this_pc].get("host") or "").strip():
+        if 0 <= this_pc < len(devices) and isinstance(devices[this_pc], dict):
+            if host:
                 devices[this_pc]["host"] = host
+            if rd_id:
+                devices[this_pc]["rustdesk_id"] = rd_id
+                devices[this_pc]["stream"] = "rustdesk"
+            if password:
+                devices[this_pc]["rustdesk_password"] = password
+        # 1) vlastní slot (zpětná kompatibilita)
+        if rd_id:
+            try:
+                self._input_sync.publish_rd(
+                    name=name,
+                    host=host,
+                    rustdesk_id=rd_id,
+                    rustdesk_password=password,
+                    this_pc=this_pc,
+                )
+            except Exception as error:
+                print(f"RD announce: {error}")
+        # 2) plný roster — ostatní přepíšou sloty + Synology údaje
+        roster_devices = []
+        for index, device in enumerate(devices[:3]):
+            if not isinstance(device, dict):
+                continue
+            roster_devices.append(
+                {
+                    "name": _canonical_pc_name(index),
+                    "host": str(device.get("host") or "").strip()[:80],
+                    "rustdesk_id": str(device.get("rustdesk_id") or "").strip()[:64],
+                    "rustdesk_password": str(device.get("rustdesk_password") or "").strip()[
+                        :128
+                    ],
+                    "stream": str(device.get("stream") or ""),
+                }
+            )
         try:
-            self._input_sync.publish_rd(
-                name=name,
-                host=host,
-                rustdesk_id=rd_id,
-                rustdesk_password=password,
-                this_pc=this_pc,
+            self._input_sync.publish_roster(
+                {
+                    "this_pc": this_pc,
+                    "devices": roster_devices,
+                    "rustdesk_host_password": password[:128],
+                    "rustdesk_id_server": str(
+                        settings.get("rustdesk_id_server")
+                        or rustdesk_bridge.DEFAULT_ID_SERVER
+                    )[:120],
+                    "rustdesk_relay_server": str(
+                        settings.get("rustdesk_relay_server")
+                        or rustdesk_bridge.DEFAULT_RELAY_SERVER
+                    )[:120],
+                    "rustdesk_key": str(settings.get("rustdesk_key") or "")[:200],
+                }
             )
         except Exception as error:
-            print(f"RD announce: {error}")
+            print(f"RD roster: {error}")
 
-    def start_rustdesk_prepare(self, password: str):
+    def start_rustdesk_prepare(
+        self,
+        password: str,
+        *,
+        id_server: str = "",
+        relay_server: str = "",
+        key: str = "",
+    ):
         import threading
+
+        id_server = (
+            str(id_server or "").strip()
+            or str(self.settings.get("rustdesk_id_server") or "").strip()
+            or rustdesk_bridge.DEFAULT_ID_SERVER
+        )
+        relay_server = (
+            str(relay_server or "").strip()
+            or str(self.settings.get("rustdesk_relay_server") or "").strip()
+            or rustdesk_bridge.DEFAULT_RELAY_SERVER
+        )
+        key = str(key or "").strip() or str(self.settings.get("rustdesk_key") or "").strip()
 
         def _worker():
             def progress(msg: str):
                 self._sync_bridge.prepare_status.emit(str(msg))
 
-            result = rustdesk_bridge.prepare_host(password, progress=progress)
+            result = rustdesk_bridge.prepare_host(
+                password,
+                progress=progress,
+                id_server=id_server,
+                relay_server=relay_server,
+                key=key,
+            )
             self._sync_bridge.prepare_done.emit(result)
 
         threading.Thread(target=_worker, name="vibe-rd-prepare", daemon=True).start()
@@ -3977,13 +4178,18 @@ class VibeWindow(QWidget):
                 self.settings["rustdesk_host_password"] = password
         self.settings["rustdesk_local_id"] = rd_id
         this_pc = int(self.settings.get("this_pc") or 0)
-        devices = self.settings.setdefault("devices", [])
-        while len(devices) <= this_pc:
-            devices.append({"name": f"PC{len(devices) + 1}", "host": "", "online": True})
+        devices, pcs = _normalize_device_slots(
+            self.settings.get("devices"), self.settings.get("pcs")
+        )
+        self.settings["devices"] = devices
+        self.settings["pcs"] = pcs
         if isinstance(devices[this_pc], dict):
             if host:
                 devices[this_pc]["host"] = host
-            # Vlastní slot nepotřebuje remote RD ID pro connect na sebe.
+            devices[this_pc]["rustdesk_id"] = rd_id
+            devices[this_pc]["rustdesk_password"] = password
+            devices[this_pc]["stream"] = "rustdesk"
+            devices[this_pc]["name"] = _canonical_pc_name(this_pc)
         save_settings(self.settings)
         self.announce_rustdesk()
         self.rebuild_devices()
@@ -3992,6 +4198,9 @@ class VibeWindow(QWidget):
 
     def _on_rd_peer(self, payload: object):
         if not isinstance(payload, dict):
+            return
+        if str(payload.get("type") or "") == "vibe_roster":
+            self._apply_rd_roster(payload)
             return
         rd_id = str(payload.get("rustdesk_id") or "").strip()
         if not rd_id:
@@ -4008,11 +4217,14 @@ class VibeWindow(QWidget):
         if not password:
             password = str(self.settings.get("rustdesk_host_password") or "").strip()
         peer_slot = payload.get("this_pc")
-        devices = self.settings.setdefault("devices", [])
-        while len(devices) < 3:
-            devices.append({"name": f"PC{len(devices) + 1}", "host": "", "online": True})
-        pcs = self.settings.get("pcs") or []
-        index = self._match_rd_device_index(devices, pcs, name=name, host=host, peer_slot=peer_slot)
+        devices, pcs = _normalize_device_slots(
+            self.settings.get("devices"), self.settings.get("pcs")
+        )
+        self.settings["devices"] = devices
+        self.settings["pcs"] = pcs
+        index = self._match_rd_device_index(
+            devices, pcs, name=name, host=host, peer_slot=peer_slot
+        )
         if index is None:
             return
         this_pc = int(self.settings.get("this_pc") or 0)
@@ -4020,7 +4232,6 @@ class VibeWindow(QWidget):
             return
         entry = devices[index] if isinstance(devices[index], dict) else {}
         changed = False
-        rename = False
         if rd_id and entry.get("rustdesk_id") != rd_id:
             entry["rustdesk_id"] = rd_id
             changed = True
@@ -4030,10 +4241,10 @@ class VibeWindow(QWidget):
         if host and entry.get("host") != host:
             entry["host"] = host
             changed = True
-        if name and not str(entry.get("name") or "").strip():
-            entry["name"] = name
+        canon = _canonical_pc_name(index)
+        if entry.get("name") != canon:
+            entry["name"] = canon
             changed = True
-            rename = True
         if rd_id and entry.get("stream") != "rustdesk":
             entry["stream"] = "rustdesk"
             changed = True
@@ -4044,13 +4255,107 @@ class VibeWindow(QWidget):
         save_settings(self.settings)
         # Credentials se na hlavním panelu neukazují — rebuild PIP řádků
         # (clear_layout) na Win problikával celé okno ~každých 15–30 s.
-        if rename:
-            self.rename_device(index, str(entry.get("name") or name))
+        self.rename_device(index, canon)
         if self._settings_window is not None and self._settings_window.isVisible():
             self._settings_window.refresh_device_rd_fields()
             self._settings_window.set_prepare_status(
-                f"LAN sync · {name or host or rd_id}"
+                f"LAN sync · {canon or host or rd_id}"
             )
+
+    def _apply_rd_roster(self, payload: dict) -> None:
+        """Přepiš sloty 0..2 z plného rosteru (kromě vlastního this_pc identity)."""
+        remote_devices = payload.get("devices")
+        if not isinstance(remote_devices, list) or not remote_devices:
+            return
+        this_pc = int(self.settings.get("this_pc") or 0)
+        devices, pcs = _normalize_device_slots(
+            self.settings.get("devices"), self.settings.get("pcs")
+        )
+        changed = False
+        shared_pw = str(payload.get("rustdesk_host_password") or "").strip()
+        if shared_pw and self.settings.get("rustdesk_host_password") != shared_pw:
+            self.settings["rustdesk_host_password"] = shared_pw[:128]
+            changed = True
+        for key in ("rustdesk_id_server", "rustdesk_relay_server", "rustdesk_key"):
+            value = str(payload.get(key) or "").strip()
+            if not value:
+                continue
+            limit = 200 if key == "rustdesk_key" else 120
+            if str(self.settings.get(key) or "") != value:
+                self.settings[key] = value[:limit]
+                changed = True
+        local_id = str(self.settings.get("rustdesk_local_id") or "").strip()
+        local_ip = rustdesk_bridge.local_ipv4()
+        for index in range(3):
+            if index >= len(remote_devices) or not isinstance(remote_devices[index], dict):
+                continue
+            remote = remote_devices[index]
+            entry = devices[index]
+            canon = _canonical_pc_name(index)
+            if entry.get("name") != canon:
+                entry["name"] = canon
+                pcs[index]["name"] = canon
+                changed = True
+            # Vlastní slot: neber cizí RD ID / host, jen doplň heslo a jméno.
+            if index == this_pc:
+                if shared_pw and entry.get("rustdesk_password") != shared_pw:
+                    entry["rustdesk_password"] = shared_pw
+                    changed = True
+                if local_id and entry.get("rustdesk_id") != local_id:
+                    entry["rustdesk_id"] = local_id
+                    entry["stream"] = "rustdesk"
+                    changed = True
+                if local_ip and entry.get("host") != local_ip:
+                    entry["host"] = local_ip
+                    changed = True
+                continue
+            rd_id = str(remote.get("rustdesk_id") or "").strip()
+            host = str(remote.get("host") or "").strip()
+            rd_pw = str(remote.get("rustdesk_password") or "").strip() or shared_pw
+            # Nepropsat omylem vlastní ID do cizího slotu.
+            if local_id and rd_id and rd_id == local_id:
+                continue
+            if local_ip and host and host == local_ip:
+                continue
+            if rd_id and entry.get("rustdesk_id") != rd_id:
+                entry["rustdesk_id"] = rd_id
+                entry["stream"] = "rustdesk"
+                changed = True
+            if host and entry.get("host") != host:
+                entry["host"] = host
+                changed = True
+            if rd_pw and entry.get("rustdesk_password") != rd_pw:
+                entry["rustdesk_password"] = rd_pw
+                changed = True
+            if rd_id and entry.get("stream") != "rustdesk":
+                entry["stream"] = "rustdesk"
+                changed = True
+            entry["online"] = True
+        if not changed:
+            return
+        self.settings["devices"] = devices
+        self.settings["pcs"] = pcs
+        self.settings["third_pc"] = True
+        save_settings(self.settings)
+        for index in range(3):
+            self.rename_device(index, _canonical_pc_name(index))
+        if self._settings_window is not None and self._settings_window.isVisible():
+            self._settings_window.refresh_device_rd_fields()
+            if hasattr(self._settings_window, "_rd_id_server"):
+                self._settings_window._rd_id_server.setText(
+                    str(self.settings.get("rustdesk_id_server") or "")
+                )
+            if hasattr(self._settings_window, "_rd_relay_server"):
+                self._settings_window._rd_relay_server.setText(
+                    str(self.settings.get("rustdesk_relay_server") or "")
+                )
+            if hasattr(self._settings_window, "_rd_key"):
+                self._settings_window._rd_key.setText(
+                    str(self.settings.get("rustdesk_key") or "")
+                )
+            if hasattr(self._settings_window, "_rd_host_password") and shared_pw:
+                self._settings_window._rd_host_password.setText(shared_pw)
+            self._settings_window.set_prepare_status("LAN sync · roster")
 
     def _match_rd_device_index(
         self,

@@ -112,6 +112,18 @@ class InputSync:
         self._last_rd[key] = payload
         self._broadcast(payload)
 
+    def publish_roster(self, payload: dict) -> None:
+        """Pošli celý seznam PC (+ Synology server) — ostatní přepíšou své sloty.
+
+        Broadcast vždy (později startující peer); dedup je na straně příjemce.
+        """
+        if not isinstance(payload, dict):
+            return
+        body = dict(payload)
+        body["type"] = "vibe_roster"
+        body["ts"] = time.time()
+        self._broadcast(body)
+
     def remembered(self, monitor_token: str) -> int | None:
         token = str(monitor_token or "").strip().lower()
         item = self._last.get(token)
@@ -182,6 +194,20 @@ class InputSync:
                 self._last_rd[rd_id] = message
                 if prev_fp == fingerprint:
                     continue
+                if self._on_rd is not None:
+                    try:
+                        self._on_rd(message)
+                    except Exception:
+                        pass
+            elif kind == "vibe_roster":
+                fingerprint = json.dumps(
+                    {k: v for k, v in message.items() if k != "ts"},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+                if self._last_rd.get("__roster__") == fingerprint:
+                    continue
+                self._last_rd["__roster__"] = fingerprint
                 if self._on_rd is not None:
                     try:
                         self._on_rd(message)
