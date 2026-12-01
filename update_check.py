@@ -1,7 +1,7 @@
-"""Autoaktualizace Monitoru z GitHub Releases (Windows + macOS zip).
+"""Autoaktualizace Monitoru z GitHub Releases (Windows zip + macOS zip/DMG).
 
-Funguje i u privátního repa (token). Mac: source zip i budoucí Monitor.app build.
-Vzor: gh-autoaktualizace — releases/latest → platform zip → aktualizace.ps1 / .sh
+Funguje i u privátního repa (token). Mac: notarizované .dmg (Monitor.app) nebo zip.
+Vzor: gh-autoaktualizace — releases/latest → asset → aktualizace.ps1 / .sh / DMG apply.
 """
 
 from __future__ import annotations
@@ -203,9 +203,11 @@ def _score_asset(name: str) -> int:
             score += 20
         if arch == "x64" and ("x64" in low or "x86_64" in low):
             score += 20
-        # Preferovat DMG / app build před source zipem.
+        # Preferovat notarizované DMG (nový apply umí DMG i bez „macos“ v názvu).
         if low.endswith(".dmg"):
-            score += 30
+            score += 55
+        if "signed" in low and low.endswith(".dmg"):
+            score += 10
         if ".app" in low or "appbundle" in low or "frozen" in low:
             score += 15
     if "monitor" in low:
@@ -350,29 +352,139 @@ def _spawn_windows_updater(script: Path, payload: Path, target: Path, work: Path
     os.startfile(str(bat))  # type: ignore[attr-defined]
 
 
+def _asset_is_dmg(url: str, name: str = "") -> bool:
+    text = f"{name} {url}".lower()
+    if ".dmg?" in text or text.rstrip("/").endswith(".dmg"):
+        return True
+    # API asset URL často bez přípony — jméno rozhodne.
+    return str(name or "").lower().endswith(".dmg")
+
+
+def _spawn_mac_dmg_updater(dmg_path: Path, target: Path, work: Path) -> None:
+    """Připoj DMG, vyměň Monitor.app, odpoj, restart — odděleně od běžící app."""
+    app = bundle_app_path()
+    if app is not None:
+        dest_app = app
+        dest_parent = app.parent
+    elif target.name.endswith(".app"):
+        dest_app = target
+        dest_parent = target.parent
+    else:
+        dest_parent = target
+        dest_app = target / "Monitor.app"
+
+    mount = work / "dmg_mount"
+    mount.mkdir(parents=True, exist_ok=True)
+    log = Path.home() / "Library" / "Logs" / "Monitor" / "update.log"
+    script = work / "apply_dmg_update.sh"
+    script.write_text(
+        f"""#!/bin/bash
+set -u
+LOG={json.dumps(str(log))}
+mkdir -p "$(dirname "$LOG")"
+log() {{ echo "$(date '+%Y-%m-%d %H:%M:%S')  $*" >>"$LOG"; }}
+log "=== DMG update start ==="
+log "DMG={dmg_path}"
+log "Dest={dest_app}"
+sleep 2
+pkill -f "/Monitor.app/Contents/MacOS/Monitor" 2>/dev/null || true
+sleep 1
+hdiutil detach "{mount}" -force >/dev/null 2>&1 || true
+if ! hdiutil attach "{dmg_path}" -mountpoint "{mount}" -nobrowse -readonly >>"$LOG" 2>&1; then
+  log "hdiutil attach failed"
+  exit 1
+fi
+SRC=""
+if [[ -d "{mount}/Monitor.app" ]]; then
+  SRC="{mount}/Monitor.app"
+else
+  SRC="$(find "{mount}" -maxdepth 2 -type d -name 'Monitor.app' 2>/dev/null | head -n1 || true)"
+fi
+if [[ -z "$SRC" || ! -d "$SRC" ]]; then
+  log "Monitor.app not found in DMG"
+  hdiutil detach "{mount}" -force >/dev/null 2>&1 || true
+  exit 1
+fi
+mkdir -p "{dest_parent}"
+TMP="{dest_parent}/Monitor.app.updating"
+rm -rf "$TMP"
+if command -v ditto >/dev/null 2>&1; then
+  ditto "$SRC" "$TMP" >>"$LOG" 2>&1 || {{ log "ditto failed"; hdiutil detach "{mount}" -force >/dev/null 2>&1 || true; exit 1; }}
+else
+  cp -R "$SRC" "$TMP" >>"$LOG" 2>&1 || {{ log "cp failed"; hdiutil detach "{mount}" -force >/dev/null 2>&1 || true; exit 1; }}
+fi
+hdiutil detach "{mount}" -force >>"$LOG" 2>&1 || true
+rm -rf "{dest_app}"
+mv "$TMP" "{dest_app}"
+chmod -R u+x "{dest_app}/Contents/MacOS" 2>/dev/null || true
+# Odstranit quarantine z downloadu
+xattr -dr com.apple.quarantine "{dest_app}" 2>/dev/null || true
+log "open {dest_app}"
+open "{dest_app}"
+log "=== DMG update done ==="
+exit 0
+""",
+        encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | 0o755)
+    subprocess.Popen(
+        ["/bin/bash", str(script)],
+        cwd=str(work),
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 def apply_update(
     zip_url: str,
     *,
     token: str = "",
     on_status: StatusCb | None = None,
+    asset_name: str = "",
 ) -> None:
-    """Stáhni zip, rozbal, spusť aktualizační skript (přežije kill app)."""
+    """Stáhni zip/DMG a spusť výměnu (přežije kill app)."""
     if sys.platform not in ("win32", "darwin"):
-        raise RuntimeError("Self-update zip: Windows a macOS.")
+        raise RuntimeError("Self-update: Windows a macOS.")
 
     token = resolve_token(token)
     target = install_dir()
     work = Path(tempfile.mkdtemp(prefix="monitor-update-"))
-    zip_path = work / "update.zip"
-    extract = work / "extract"
-    extract.mkdir(parents=True, exist_ok=True)
+    is_dmg = sys.platform == "darwin" and _asset_is_dmg(zip_url, asset_name)
+    download_path = work / ("update.dmg" if is_dmg else "update.zip")
 
     if on_status:
         on_status("Stahuji update…")
-    _download(zip_url, zip_path, token=token, on_status=on_status)
+    _download(zip_url, download_path, token=token, on_status=on_status)
+
+    # Ověř, že jsme nestáhli HTML chybovou stránku / JSON.
+    try:
+        head = download_path.read_bytes()[:16]
+    except OSError as error:
+        raise RuntimeError(f"Stažený update nejde přečíst: {error}") from error
+    if head.startswith(b"<!DOCTYPE") or head.startswith(b"{") or head.startswith(b"<html"):
+        raise RuntimeError(
+            "Stažený soubor není update (HTML/JSON). Zkontroluj GitHub token."
+        )
+
+    if is_dmg:
+        # UDIF / kolyha magic — DMG často začíná koly / %… / zlib
+        if on_status:
+            on_status("Instaluji z DMG…")
+        _spawn_mac_dmg_updater(download_path, target, work)
+        return
+
     if on_status:
         on_status("Rozbaluji…")
-    shutil.unpack_archive(str(zip_path), str(extract))
+    extract = work / "extract"
+    extract.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.unpack_archive(str(download_path), str(extract))
+    except shutil.ReadError as error:
+        raise RuntimeError(
+            "Stažený soubor nejde rozbalit jako zip "
+            f"(možná DMG pojmenovaný jako zip): {error}"
+        ) from error
     payload = find_update_payload(extract)
     if payload is None:
         raise RuntimeError("V zipu chybí Monitor (exe / .app / main.py).")
@@ -395,7 +507,7 @@ def apply_update(
         _spawn_windows_updater(script, payload, target, work)
         return
 
-    # macOS — source i budoucí Monitor.app / onedir build
+    # macOS zip — source / Monitor.app / onedir
     script = payload / "aktualizace.sh"
     if not script.is_file():
         for candidate in (
@@ -409,7 +521,6 @@ def apply_update(
             raise RuntimeError("V zipu chybí aktualizace.sh.")
     script.chmod(script.stat().st_mode | 0o755)
     restart = _restart_hint(target)
-    # Když zip přinese Monitor.app a cil je parent, restart = nový .app
     if (payload / "Monitor.app").is_dir():
         restart = str(target / "Monitor.app")
     cmd = [
@@ -482,7 +593,12 @@ def run_check(
         if on_status:
             on_status(f"Nová verze {remote} — stahuji…")
         try:
-            apply_update(str(latest["zip_url"]), token=token, on_status=on_status)
+            apply_update(
+                str(latest["zip_url"]),
+                token=token,
+                on_status=on_status,
+                asset_name=str(latest.get("zip_name") or ""),
+            )
         except Exception as error:
             return {"ok": False, "state": "error", "message": str(error), "remote": remote}
         return {
