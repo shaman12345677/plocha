@@ -243,7 +243,7 @@ from PyQt6.QtWidgets import (
 )
 
 APP_NAME = "Monitor"
-APP_VERSION = "1.0.13"
+APP_VERSION = "1.0.14"
 
 STREAM_SIZE = QSize(720, 405)
 STREAM_EDGE = 6
@@ -296,10 +296,28 @@ INPUT_FX_STYLES = (
     ("none", "Žádný"),
 )
 
+def _frozen_settings_path() -> Path:
+    """Na Macu nesmí settings ležet uvnitř .app — zápis rozbije podpis."""
+    if sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support" / "Monitor"
+    else:
+        base = Path(sys.executable).resolve().parent
+    base.mkdir(parents=True, exist_ok=True)
+    path = base / "settings.json"
+    legacy = Path(sys.executable).resolve().parent / "settings.json"
+    if not path.exists() and legacy.is_file() and legacy.resolve() != path.resolve():
+        try:
+            path.write_text(legacy.read_text(encoding="utf-8"), encoding="utf-8")
+        except OSError:
+            pass
+    return path
+
+
 SETTINGS_PATH = _resource_path("settings.json")
 # U portable buildu drž settings vedle exe (zapisovatelné), ne v _internal.
+# Na Macu je zapisovatelná kopie mimo balíček.
 if getattr(sys, "frozen", False):
-    SETTINGS_PATH = Path(sys.executable).resolve().parent / "settings.json"
+    SETTINGS_PATH = _frozen_settings_path()
 
 ACCENTS = ("#7AA2FF", "#3DDC97", "#C084FC", "#F0A202", "#F07178")
 
@@ -666,6 +684,7 @@ def _app_icon() -> QIcon:
 
 
 def save_settings(settings: dict):
+    SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
     SETTINGS_PATH.write_text(
         json.dumps(settings, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
