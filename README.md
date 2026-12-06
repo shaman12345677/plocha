@@ -51,14 +51,16 @@ Volitelně zkopíruj [`.env.build.example`](.env.build.example) → `.env.build`
 | Myš/klávesnice | Efekty vstupu (u WebRTC PIP) |
 | Aktualizace | Token, zapnutí auto-update, kontrola teď |
 
-Lokální config: `settings.json` (gitignored). Token pro privátní releases:
+Lokální config: `settings.json` (gitignored). Veřejný release se kontroluje bez tokenu.
+
+Token jen když repozitář zůstane soukromý:
 
 - `update_token.txt` vedle `Monitor.exe` / ve složce projektu, nebo
 - pole v Nastavení, nebo
 - env `MONITOR_GH_TOKEN`
 
 Vzor: [`update_token.txt.example`](update_token.txt.example)  
-PAT potřebuje čtení Releases (`repo` / Contents: Read).
+PAT potřebuje čtení Releases (`repo` / Contents: Read). Do gitu ani do release zipu token nepatří.
 
 ## Autoaktualizace
 

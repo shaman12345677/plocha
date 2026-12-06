@@ -26,3 +26,5 @@ Monitor-portable/
 update_token.txt
 .monitor_gh_token
 settings.json
+chyba*.txt
+.venv.nosync

@@ -936,7 +936,7 @@ def local_ipv4_addresses() -> set[str]:
         pass
     try:
         probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        probe.connect(("10.0.2.1", 80))
+        probe.connect(("8.8.8.8", 80))
         found.add(probe.getsockname()[0])
         probe.close()
     except Exception:

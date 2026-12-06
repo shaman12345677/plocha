@@ -547,10 +547,10 @@ def set_permanent_password(password: str, exe: Path | None = None) -> None:
     raise RuntimeError("Nastavení hesla RD: jen Windows a Mac.")
 
 
-# Synology RustDesk Server (hbbs/hbbr) — výchozí LAN.
-DEFAULT_ID_SERVER = "10.0.2.201:21116"
-DEFAULT_RELAY_SERVER = "10.0.2.201:21117"
-DEFAULT_KEY = "F9eOaBTeT2ClRM8Lk+kbsSHlzfVlAsUJgmwFB39gbE8="
+# Vlastní RustDesk server se bere ze settings. Ve zdroji žádná výchozí adresa ani klíč.
+DEFAULT_ID_SERVER = ""
+DEFAULT_RELAY_SERVER = ""
+DEFAULT_KEY = ""
 
 
 def _toml_escape(value: str) -> str:

@@ -305,12 +305,12 @@ ACCENTS = ("#7AA2FF", "#3DDC97", "#C084FC", "#F0A202", "#F07178")
 
 # Pevné pořadí slotů napříč všemi PC — LAN sync mapuje podle indexu.
 CANONICAL_PC_NAMES = ("Admin-Pc", "Mac-Mini", "MacBook")
-# Tovární síť / RustDesk (Admin-Pc → Mac-Mini → MacBook).
-DEFAULT_RD_PASSWORD = "Shaman239181"
-DEFAULT_RD_KEY = "F9eOaBTeT2ClRM8Lk+kbsSHlzfVlAsUJgmwFB39gbE8="
-DEFAULT_DEVICE_HOSTS = ("10.0.2.12", "10.0.2.192", "10.0.2.24")
-DEFAULT_DEVICE_RD_IDS = ("522318033", "373121269", "446568046")
-DEFAULT_GH_TOKEN = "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"
+# Síť, RustDesk a token žijí jen v místním settings.json / update_token.txt.
+DEFAULT_RD_PASSWORD = ""
+DEFAULT_RD_KEY = ""
+DEFAULT_DEVICE_HOSTS = ("", "", "")
+DEFAULT_DEVICE_RD_IDS = ("", "", "")
+DEFAULT_GH_TOKEN = ""
 
 DEFAULT_SETTINGS = {
     "accent": ACCENTS[0],
@@ -341,8 +341,8 @@ DEFAULT_SETTINGS = {
             "stream": "rustdesk",
         },
     ],
-    "rustdesk_id_server": "10.0.2.201:21116",
-    "rustdesk_relay_server": "10.0.2.201:21117",
+    "rustdesk_id_server": "",
+    "rustdesk_relay_server": "",
     "rustdesk_key": DEFAULT_RD_KEY,
     "rustdesk_host_password": DEFAULT_RD_PASSWORD,
     "update_github_token": DEFAULT_GH_TOKEN,
@@ -2767,7 +2767,7 @@ class SettingsWindow(QWidget):
         self._rd_pw_fields: list[QLineEdit] = []
         for index in range(3):
             field = self._field()
-            field.setPlaceholderText("např. 10.0.2.12")
+            field.setPlaceholderText("např. 192.168.1.10")
             self._host_fields.append(field)
             layout.addWidget(self._form_row(f"Adresa PC{index + 1}", field))
             rd_id = self._field()

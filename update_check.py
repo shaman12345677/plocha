@@ -23,8 +23,8 @@ from typing import Callable
 
 DEFAULT_REPO = "shaman12345677/plocha"
 USER_AGENT = "Monitor-UpdateCheck/1.0"
-# Tovární token (privátní repo) — když chybí settings / update_token.txt.
-DEFAULT_GH_TOKEN = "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"
+# Veřejné releases token nepotřebují. Soukromé bere update_token.txt nebo env.
+DEFAULT_GH_TOKEN = ""
 
 StatusCb = Callable[[str], None]
 

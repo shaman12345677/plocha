@@ -1,10 +1,29 @@
+import json
+import os
 import socket
 import sys
+from pathlib import Path
 
 from pynput import mouse
 
-# Mac posílá na Windows (Admin-PC), Windows posílá na tenhle MacBook.
-TARGET_IP = "10.0.2.12" if sys.platform == "darwin" else "10.0.2.24"
+def _target_ip() -> str:
+    override = os.environ.get("MONITOR_TARGET_IP", "").strip()
+    if override:
+        return override
+    path = Path(__file__).resolve().parent / "settings.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        devices = data.get("devices") or []
+        index = 0 if sys.platform == "darwin" else 2
+        if 0 <= index < len(devices) and isinstance(devices[index], dict):
+            return str(devices[index].get("host") or "").strip()
+    except (OSError, json.JSONDecodeError):
+        pass
+    return ""
+
+
+# Mac bere první počítač ze settings.json, Windows třetí. Jinak MONITOR_TARGET_IP.
+TARGET_IP = _target_ip()
 TARGET_PORT = 50005
 
 # Získání rozlišení hlavní obrazovky (příklad pro Full HD / 4K, lze upravit)

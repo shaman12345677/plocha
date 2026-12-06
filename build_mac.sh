@@ -7,7 +7,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
-PODPIS_DIR="${PODPIS_DIR:-/Users/samekt/Documents/programovani/Podpis}"
+PODPIS_DIR="${PODPIS_DIR:-$ROOT/../Podpis}"
 WORK="${MONITOR_BUILD_DIR:-/tmp/monitor-mac-build}"
 OUT="${MONITOR_DIST_DIR:-/tmp/monitor-mac-dist}"
 ENTITLEMENTS="$ROOT/packaging/entitlements.mac.plist"
@@ -21,10 +21,16 @@ if [[ -f "$ROOT/.env.build" ]]; then
   set +a
 fi
 
-API_KEY="${APPLE_API_KEY:-$PODPIS_DIR/AuthKey_248C9LR3S4.p8}"
-API_KEY_ID="${APPLE_API_KEY_ID:-248C9LR3S4}"
-API_ISSUER="${APPLE_API_ISSUER_ID:-64ad6492-e2fe-4973-9b41-79217eaaa6c5}"
-TEAM_ID="${APPLE_TEAM_ID:-5VL45NGMHA}"
+if [[ -z "${APPLE_API_KEY:-}" ]]; then
+  APPLE_API_KEY="$(ls "$PODPIS_DIR"/AuthKey_*.p8 2>/dev/null | head -n 1 || true)"
+fi
+API_KEY="${APPLE_API_KEY:-}"
+if [[ -z "${APPLE_API_KEY_ID:-}" && -n "$API_KEY" ]]; then
+  APPLE_API_KEY_ID="$(basename "$API_KEY" | sed -E 's/^AuthKey_([^.]+)\.p8$/\1/')"
+fi
+API_KEY_ID="${APPLE_API_KEY_ID:-}"
+API_ISSUER="${APPLE_API_ISSUER_ID:-}"
+TEAM_ID="${APPLE_TEAM_ID:-}"
 # Preferuj hash (bez UTF-8 jména TOMÁŠ — v shellu se snadno rozbije encoding).
 SIGN_ID="${APPLE_SIGN_IDENTITY:-}"
 if [[ -z "$SIGN_ID" ]]; then
@@ -41,6 +47,10 @@ fi
 if [[ ! -f "$API_KEY" ]]; then
   echo "Chybí API klíč: $API_KEY" >&2
   echo "Očekávám Podpis AuthKey, nebo APPLE_API_KEY v .env.build." >&2
+  exit 1
+fi
+if [[ -z "$API_ISSUER" || -z "$TEAM_ID" ]]; then
+  echo "Doplň APPLE_API_ISSUER_ID a APPLE_TEAM_ID do .env.build." >&2
   exit 1
 fi
 if [[ ! -f "$ENTITLEMENTS" ]]; then

@@ -32,16 +32,7 @@ jobs:
           Copy-Item -Recurse -Force "dist\Monitor\*" $stage
           Copy-Item -Force "aktualizace.ps1" "$stage\aktualizace.ps1"
           Copy-Item -Force "aktualizace.sh" "$stage\aktualizace.sh" -ErrorAction SilentlyContinue
-          if (Test-Path "update_token.txt") {
-            Copy-Item -Force "update_token.txt" "$stage\update_token.txt"
-          } elseif ($env:MONITOR_GH_TOKEN) {
-            Set-Content -Encoding ascii -NoNewline -Path "$stage\update_token.txt" -Value $env:MONITOR_GH_TOKEN
-          } else {
-            # Tovární token z update_check (privátní repo) — ať auto-update funguje hned.
-            $tok = Select-String -Path "update_check.py" -Pattern 'DEFAULT_GH_TOKEN\s*=\s*"([^"]+)"' | ForEach-Object { $_.Matches.Groups[1].Value } | Select-Object -First 1
-            if ($tok) { Set-Content -Encoding ascii -Path "$stage\update_token.txt" -Value $tok }
-          }
-          "Monitor $ver — Windows portable`nSpusť Monitor.exe." | Set-Content -Encoding UTF8 "$stage\CTI-ME.txt"
+          "Monitor $ver — Windows portable`nSpusť Monitor.exe.`nAktualizace bere veřejný GitHub Release, do balíčku nepatří token." | Set-Content -Encoding UTF8 "$stage\CTI-ME.txt"
           $zip = "Monitor-$ver-win-x64.zip"
           if (Test-Path $zip) { Remove-Item $zip -Force }
           Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
@@ -103,7 +94,7 @@ jobs:
           cat > "$STAGE/CTI-ME.txt" <<EOF
           Monitor $VER — macOS
           Preferuj Monitor.app / binárku pokud je ve zipu, jinak ./spustit.command.
-          Autoaktualizace: GitHub Releases (*-macos-arm64.zip), i privátní repo + token.
+          Autoaktualizace: veřejný GitHub Release (*-macos-arm64.zip). Token do balíčku nepatří.
           EOF
           ZIP="Monitor-${VER}-macos-arm64.zip"
           rm -f "$ZIP"
