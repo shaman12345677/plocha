@@ -343,7 +343,8 @@ if getattr(sys, "frozen", False):
 ACCENTS = ("#7AA2FF", "#3DDC97", "#C084FC", "#F0A202", "#F07178")
 
 # Pevné pořadí slotů napříč všemi PC — LAN sync mapuje podle indexu.
-CANONICAL_PC_NAMES = ("Admin-Pc", "Mac-Mini", "MacBook")
+# Generické názvy (žádné osobní hostname / IP / ID / hesla ve zdroji).
+CANONICAL_PC_NAMES = ("PC1", "PC2", "PC3")
 # Síť, RustDesk a token žijí jen v místním settings.json / update_token.txt.
 DEFAULT_RD_PASSWORD = ""
 DEFAULT_RD_KEY = ""
@@ -398,7 +399,7 @@ def _canonical_pc_name(index: int, current: str = "") -> str:
 
 
 def _normalize_device_slots(devices: list | None, pcs: list | None = None) -> tuple[list, list]:
-    """Vždy 3 sloty v pořadí Admin-Pc, Mac-Mini, MacBook."""
+    """Vždy 3 sloty v pořadí PC1, PC2, PC3."""
     src_devices = list(devices) if isinstance(devices, list) else []
     src_pcs = list(pcs) if isinstance(pcs, list) else []
     out_devices: list = []
@@ -2604,7 +2605,7 @@ class SettingsWindow(QWidget):
 
         self._this_pc = self._combo()
         layout.addWidget(self._form_row("Tento počítač", self._this_pc))
-        order_hint = QLabel("Pořadí vždy: Admin-Pc → Mac-Mini → MacBook (IP/ID jsou přednastavené).")
+        order_hint = QLabel("Pořadí vždy: PC1 → PC2 → PC3 (IP/ID/heslo doplň sám).")
         order_hint.setWordWrap(True)
         order_hint.setStyleSheet(
             "color: rgba(255,255,255,180); font-size: 11px; background: transparent;"
@@ -2811,7 +2812,7 @@ class SettingsWindow(QWidget):
         layout.addWidget(self._rd_prepare_status)
 
         layout.addWidget(self._section("STREAM"))
-        peer_hint = QLabel("Přednastavené IP/ID (Admin-Pc → Mac-Mini → MacBook). Ruční úprava je možná.")
+        peer_hint = QLabel("IP a RustDesk ID u PC1–PC3 jsou prázdná — vyplň je ručně.")
         peer_hint.setWordWrap(True)
         peer_hint.setStyleSheet(
             "color: rgba(255,255,255,180); font-size: 11px; background: transparent;"
@@ -3232,7 +3233,7 @@ class SettingsWindow(QWidget):
         self._fill_this_pc()
 
     def _set_pc_enabled(self, index: int, enabled: bool):
-        # Názvy jsou pevné (Admin-Pc / Mac-Mini / MacBook) — vždy viditelné.
+        # Názvy jsou pevné (PC1 / PC2 / PC3) — vždy viditelné.
         if index < len(self._name_fields):
             self._name_fields[index].setText(_canonical_pc_name(index))
             self._name_fields[index].setEnabled(True)
