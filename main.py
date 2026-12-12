@@ -47,16 +47,37 @@ def _unblock_windows_dlls(folder: Path):
     """Soubory z iCloudu mívají zámek, kvůli kterému Windows knihovnu nenačte."""
     import subprocess
 
-    command = (
-        "Get-ChildItem -LiteralPath "
-        + "'" + str(folder).replace("'", "''") + "'"
-        + " -Recurse -Include *.dll,*.pyd -ErrorAction SilentlyContinue | Unblock-File"
+    # -File + arg místo interpolace do -Command (méně prostoru pro injection).
+    script = (
+        "param([Parameter(Mandatory=$true)][string]$Root)\n"
+        "Get-ChildItem -LiteralPath $Root -Recurse -Include *.dll,*.pyd "
+        "-ErrorAction SilentlyContinue | Unblock-File\n"
     )
-    subprocess.run(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
-        check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    import tempfile as _tempfile
+
+    tmp = Path(_tempfile.mkdtemp(prefix="monitor-unblock-")) / "unblock.ps1"
+    try:
+        tmp.write_text(script, encoding="utf-8")
+        subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(tmp),
+                "-Root",
+                str(folder),
+            ],
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+            tmp.parent.rmdir()
+        except OSError:
+            pass
 
 
 def _try_load_qwindows(platforms: Path):
@@ -470,6 +491,13 @@ def load_settings() -> dict:
             data.get("update_github_token") or DEFAULT_GH_TOKEN
         ),
     }
+    # Self-update allowlist — cizí repo z settings.json nepřijímej.
+    try:
+        settings["update_repo"] = update_check.assert_allowed_repo(
+            settings["update_repo"]
+        )
+    except RuntimeError:
+        settings["update_repo"] = DEFAULT_SETTINGS["update_repo"]
     if settings["accent"] not in ACCENTS:
         settings["accent"] = ACCENTS[0]
     settings["transparency"] = min(1.0, max(0.0, settings["transparency"]))
@@ -1502,6 +1530,13 @@ class StreamWindow(QWidget):
         self._refresh_stats()
         try:
             runtime = stream_rtc.get_runtime()
+            # Stejné společné heslo jako na hostiteli → signaling token.
+            rd_pw = str(self._device.get("rustdesk_password") or "").strip()
+            if not rd_pw:
+                rd_pw = str(
+                    self._owner.settings.get("rustdesk_host_password") or ""
+                ).strip()
+            runtime.set_signal_token(stream_rtc.derive_signal_token(rd_pw))
             runtime.start()
             self._viewer_id = runtime.watch(
                 host,
@@ -3241,6 +3276,11 @@ class SettingsWindow(QWidget):
         self._owner.settings["rustdesk_relay_server"] = relay_server[:120]
         self._owner.settings["rustdesk_key"] = key[:200]
         self._owner.settings["rustdesk_host_password"] = password[:128]
+        if hasattr(self._owner, "_input_sync"):
+            self._owner._input_sync.set_secret(password[:128])
+        stream_rtc.get_runtime().set_signal_token(
+            stream_rtc.derive_signal_token(password[:128])
+        )
         self._rd_prepare_btn.setEnabled(False)
         self._rd_prepare_status.setText(
             "Připravuji RustDesk…"
@@ -3351,6 +3391,11 @@ class SettingsWindow(QWidget):
         if hasattr(self, "_rd_host_password"):
             host_pw = self._rd_host_password.text().strip()[:128]
         settings["rustdesk_host_password"] = host_pw
+        if hasattr(self._owner, "_input_sync"):
+            self._owner._input_sync.set_secret(host_pw)
+        stream_rtc.get_runtime().set_signal_token(
+            stream_rtc.derive_signal_token(host_pw)
+        )
         if hasattr(self, "_rd_local_id"):
             settings["rustdesk_local_id"] = self._rd_local_id.text().strip()[:64]
         if hasattr(self, "_rd_id_server"):
@@ -3538,6 +3583,9 @@ class VibeWindow(QWidget):
         self._input_sync = input_sync.InputSync(
             on_active=lambda token, code: self._sync_bridge.active.emit(token, int(code)),
             on_rd=lambda payload: self._sync_bridge.rd.emit(payload),
+        )
+        self._input_sync.set_secret(
+            str(self.settings.get("rustdesk_host_password") or "")
         )
         self._rd_announce_timer = QTimer(self)
         self._rd_announce_timer.setInterval(30_000)
@@ -4012,7 +4060,13 @@ class VibeWindow(QWidget):
                     stream_rtc.ensure_mac_screen_access()
                 # Bez Zpřístupnění jde pohyb (warp), ale ne klik/klávesy z Windows.
                 stream_control.ensure_mac_accessibility()
-            stream_rtc.get_runtime().start()
+            runtime = stream_rtc.get_runtime()
+            runtime.set_signal_token(
+                stream_rtc.derive_signal_token(
+                    str(self.settings.get("rustdesk_host_password") or "")
+                )
+            )
+            runtime.start()
         except Exception as error:
             print(f"Stream server: {error}")
 
@@ -4102,7 +4156,7 @@ class VibeWindow(QWidget):
         threading.Thread(target=_worker, name="vibe-rd-online", daemon=True).start()
 
     def announce_rustdesk(self):
-        """Pošli po LAN jen Synology údaje (IP/ID slotů se nesdílí — zůstávají přednastavené)."""
+        """Pošli po LAN jen adresy Synology serverů (HMAC). Heslo/klíč se neposílají."""
         settings = self.settings
         devices, pcs = _normalize_device_slots(
             settings.get("devices"), settings.get("pcs")
@@ -4111,6 +4165,7 @@ class VibeWindow(QWidget):
         settings["pcs"] = pcs
         settings["third_pc"] = True
         password = str(settings.get("rustdesk_host_password") or "").strip()
+        self._input_sync.set_secret(password)
         this_pc = int(settings.get("this_pc") or 0)
         # IP/ID v devices nepřepisovat z lokální adresy — tovární / ruční hodnoty.
         try:
@@ -4118,7 +4173,6 @@ class VibeWindow(QWidget):
                 {
                     "this_pc": this_pc,
                     "devices": [],  # záměrně prázdné — žádný přepis PC1/2/3
-                    "rustdesk_host_password": password[:128],
                     "rustdesk_id_server": str(
                         settings.get("rustdesk_id_server")
                         or rustdesk_bridge.DEFAULT_ID_SERVER
@@ -4127,7 +4181,6 @@ class VibeWindow(QWidget):
                         settings.get("rustdesk_relay_server")
                         or rustdesk_bridge.DEFAULT_RELAY_SERVER
                     )[:120],
-                    "rustdesk_key": str(settings.get("rustdesk_key") or "")[:200],
                 }
             )
         except Exception as error:
@@ -4260,33 +4313,20 @@ class VibeWindow(QWidget):
         return
 
     def _apply_rd_roster(self, payload: dict) -> None:
-        """LAN: jen Synology server/key/heslo. IP/ID PC1–3 zůstávají přednastavené."""
+        """LAN: jen adresy id/relay serverů (HMAC už ověřen). Heslo/klíč ze sítě neber."""
         changed = False
-        shared_pw = str(payload.get("rustdesk_host_password") or "").strip()
-        if shared_pw and self.settings.get("rustdesk_host_password") != shared_pw:
-            self.settings["rustdesk_host_password"] = shared_pw[:128]
-            changed = True
-        for key in ("rustdesk_id_server", "rustdesk_relay_server", "rustdesk_key"):
+        for key in ("rustdesk_id_server", "rustdesk_relay_server"):
             value = str(payload.get(key) or "").strip()
             if not value:
                 continue
-            limit = 200 if key == "rustdesk_key" else 120
+            # Základní validace host:port — žádné mezery / řídicí znaky.
+            if any(ch.isspace() or ord(ch) < 32 for ch in value):
+                continue
+            if len(value) > 120:
+                continue
             if str(self.settings.get(key) or "") != value:
-                self.settings[key] = value[:limit]
+                self.settings[key] = value[:120]
                 changed = True
-        # Heslo do všech slotů (společné), bez sahání na host / rustdesk_id.
-        if shared_pw:
-            devices, pcs = _normalize_device_slots(
-                self.settings.get("devices"), self.settings.get("pcs")
-            )
-            self.settings["devices"] = devices
-            self.settings["pcs"] = pcs
-            for entry in devices:
-                if not isinstance(entry, dict):
-                    continue
-                if entry.get("rustdesk_password") != shared_pw:
-                    entry["rustdesk_password"] = shared_pw
-                    changed = True
         if not changed:
             return
         save_settings(self.settings)
@@ -4300,13 +4340,7 @@ class VibeWindow(QWidget):
                 self._settings_window._rd_relay_server.setText(
                     str(self.settings.get("rustdesk_relay_server") or "")
                 )
-            if hasattr(self._settings_window, "_rd_key"):
-                self._settings_window._rd_key.setText(
-                    str(self.settings.get("rustdesk_key") or "")
-                )
-            if hasattr(self._settings_window, "_rd_host_password") and shared_pw:
-                self._settings_window._rd_host_password.setText(shared_pw)
-            self._settings_window.set_prepare_status("LAN sync · Synology")
+            self._settings_window.set_prepare_status("LAN sync · servery")
 
     def _match_rd_device_index(
         self,

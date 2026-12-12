@@ -40,6 +40,17 @@ from desktop_capture import (
 )
 
 SIGNAL_PORT = 50007
+_SIGNAL_TOKEN_SALT = b"monitor-signal-v1:"
+
+
+def derive_signal_token(secret: str) -> str:
+    """Odvoď token pro WS /signal ze společného hesla (nesdílí plaintext)."""
+    import hashlib
+
+    text = str(secret or "").strip()
+    if not text:
+        return ""
+    return hashlib.sha256(_SIGNAL_TOKEN_SALT + text.encode("utf-8")).hexdigest()[:32]
 MIN_STREAM_FPS = 60.0
 # Auto = max šířka pro použitelný obraz; „native“ v ⚙ = plné rozlišení zdroje.
 AUTO_MAX_WIDTH = 1920
@@ -1335,6 +1346,10 @@ class StreamRuntime:
         self._senders: dict[str, dict[str, Any]] = {}
         self._viewers: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
+        self._signal_token = ""
+
+    def set_signal_token(self, token: str) -> None:
+        self._signal_token = str(token or "").strip()
 
     @property
     def running(self) -> bool:
@@ -1983,6 +1998,23 @@ class StreamRuntime:
             await asyncio.sleep(0.2)
 
     async def _handle_signal(self, request: web.Request):
+        # Auth: query ?token= / hlavička X-Monitor-Token. Bez tokenu na serveru
+        # povol jen loopback (vývoj); jinak 401.
+        expected = str(self._signal_token or "").strip()
+        provided = str(
+            request.rel_url.query.get("token")
+            or request.headers.get("X-Monitor-Token")
+            or ""
+        ).strip()
+        peer = request.remote or ""
+        is_loopback = peer in ("127.0.0.1", "::1", "localhost")
+        if expected:
+            import hmac as _hmac
+
+            if not provided or not _hmac.compare_digest(provided, expected):
+                raise web.HTTPUnauthorized(text="signaling token required")
+        elif not is_loopback:
+            raise web.HTTPUnauthorized(text="signaling token not configured")
         # Delší heartbeat — při zátěži encode nesmí WS spadnout a shodit stream.
         ws = web.WebSocketResponse(heartbeat=30, autoping=True)
         await ws.prepare(request)
@@ -2434,11 +2466,19 @@ class StreamRuntime:
                 if viewer_id in self._viewers:
                     self._viewers[viewer_id]["task"] = task
 
+        from urllib.parse import quote
+
+        token = str(self._signal_token or "").strip()
         url = f"ws://{target}:{self.port}/signal"
+        if token:
+            url = f"{url}?token={quote(token, safe='')}"
         try:
             timeout = ClientTimeout(total=12, connect=5)
+            headers = {"X-Monitor-Token": token} if token else None
             async with ClientSession(timeout=timeout) as session:
-                async with session.ws_connect(url, heartbeat=30, autoping=True) as ws:
+                async with session.ws_connect(
+                    url, heartbeat=30, autoping=True, headers=headers
+                ) as ws:
                     pc.addTransceiver("video", direction="recvonly")
                     _prefer_codec(pc, prefs.get("codec"))
                     offer = await pc.createOffer()

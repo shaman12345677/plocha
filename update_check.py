@@ -25,11 +25,110 @@ DEFAULT_REPO = "shaman12345677/plocha"
 USER_AGENT = "Monitor-UpdateCheck/1.0"
 # Veřejné releases token nepotřebují. Soukromé bere update_token.txt nebo env.
 DEFAULT_GH_TOKEN = ""
+# Self-update smí stahovat jen z těchto hostitelů a repositářů.
+ALLOWED_UPDATE_REPOS = frozenset({DEFAULT_REPO.lower()})
+ALLOWED_DOWNLOAD_HOSTS = frozenset(
+    {
+        "api.github.com",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    }
+)
 
 StatusCb = Callable[[str], None]
 
 _lock = threading.Lock()
 _last_check = 0.0
+
+
+def normalize_repo(repo: str) -> str:
+    text = str(repo or "").strip().strip("/")
+    if text.lower().startswith("https://github.com/"):
+        text = text.split("github.com/", 1)[1]
+    if text.endswith(".git"):
+        text = text[:-4]
+    return text
+
+
+def assert_allowed_repo(repo: str) -> str:
+    normalized = normalize_repo(repo)
+    if normalized.lower() not in ALLOWED_UPDATE_REPOS:
+        raise RuntimeError(
+            f"Update repo není na allowlistu: {normalized!r}. "
+            f"Povoleno: {', '.join(sorted(ALLOWED_UPDATE_REPOS))}."
+        )
+    return normalized
+
+
+def assert_allowed_download_url(url: str) -> str:
+    from urllib.parse import urlparse
+
+    text = str(url or "").strip()
+    parsed = urlparse(text)
+    if parsed.scheme != "https":
+        raise RuntimeError(f"Update URL musí být HTTPS: {text[:120]}")
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_DOWNLOAD_HOSTS:
+        raise RuntimeError(f"Update hostitel není povolen: {host or '?'}")
+    return text
+
+
+def sha256_file(path: Path) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def parse_sha256sums(text: str) -> dict[str, str]:
+    """Parse `SHA256  filename` / `SHA256 *filename` řádky."""
+    out: dict[str, str] = {}
+    for line in str(text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        digest = parts[0].lower()
+        name = parts[1]
+        if name.startswith("*") or name.startswith("?"):
+            name = name[1:]
+        name = Path(name).name
+        if re.fullmatch(r"[0-9a-f]{64}", digest) and name:
+            out[name] = digest
+    return out
+
+
+def _safe_extract_zip(zip_path: Path, dest: Path) -> None:
+    """Rozbal ZIP s ochranou proti path traversal (zip slip)."""
+    import zipfile
+
+    dest = dest.resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            name = info.filename.replace("\\", "/")
+            if not name or name.startswith("/") or name.startswith("../") or "/../" in f"/{name}/":
+                raise RuntimeError(f"ZIP obsahuje nebezpečnou cestu: {info.filename!r}")
+            if name.startswith("..") or ".." in Path(name).parts:
+                raise RuntimeError(f"ZIP obsahuje nebezpečnou cestu: {info.filename!r}")
+            target = (dest / name).resolve()
+            if not str(target).startswith(str(dest) + os.sep) and target != dest:
+                raise RuntimeError(f"ZIP path escape: {info.filename!r}")
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, target.open("wb") as out:
+                shutil.copyfileobj(src, out)
 
 
 def parse_version(text: str) -> tuple[int, ...]:
@@ -154,18 +253,24 @@ def platform_asset_hints() -> list[str]:
 
 
 def _http_json(url: str, token: str = "") -> dict:
+    assert_allowed_download_url(url)
     req = urllib.request.Request(url, headers=_auth_headers(token))
     with urllib.request.urlopen(req, timeout=45) as resp:
+        final = resp.geturl() if hasattr(resp, "geturl") else url
+        assert_allowed_download_url(final)
         return json.loads(resp.read().decode("utf-8"))
 
 
 def _download(url: str, dest: Path, token: str = "", on_status: StatusCb | None = None) -> None:
+    assert_allowed_download_url(url)
     dest.parent.mkdir(parents=True, exist_ok=True)
     # Privátní release asset vyžaduje token i na browser_download_url.
     headers = _auth_headers(token)
     headers["Accept"] = "application/octet-stream"
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=300) as resp, dest.open("wb") as out:
+        final = resp.geturl() if hasattr(resp, "geturl") else url
+        assert_allowed_download_url(final)
         total = int(resp.headers.get("Content-Length") or 0)
         done = 0
         while True:
@@ -278,8 +383,9 @@ def find_update_payload(extract_root: Path) -> Path | None:
 
 
 def check_latest(repo: str = DEFAULT_REPO, token: str = "") -> dict:
-    """Vrátí {tag, version, zip_name, zip_url, notes} nebo raises."""
+    """Vrátí {tag, version, zip_name, zip_url, notes, sha256?, sha256_url?} nebo raises."""
     token = resolve_token(token)
+    repo = assert_allowed_repo(repo)
     url = f"https://api.github.com/repos/{repo}/releases/latest"
     try:
         data = _http_json(url, token=token)
@@ -296,17 +402,58 @@ def check_latest(repo: str = DEFAULT_REPO, token: str = "") -> dict:
             ) from error
         raise
     tag = str(data.get("tag_name") or "")
-    picked = _pick_zip_asset(data.get("assets") or [])
+    assets = data.get("assets") or []
+    picked = _pick_zip_asset(assets)
     if not picked:
         plat = "win-x64.zip" if sys.platform == "win32" else f"macos-{mac_arch_tag()}.zip"
         raise RuntimeError(f"Na GitHub Release chybí {plat} asset.")
     name, zip_url = picked
+    assert_allowed_download_url(zip_url)
+    sha_map: dict[str, str] = {}
+    sha_url = ""
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        aname = str(asset.get("name") or "")
+        low = aname.lower()
+        if low in ("sha256sums", "sha256sums.txt", "sha256.txt") or low.endswith(
+            ".sha256"
+        ):
+            cand = str(asset.get("url") or asset.get("browser_download_url") or "")
+            if cand:
+                sha_url = cand
+                break
+    if sha_url:
+        try:
+            assert_allowed_download_url(sha_url)
+            # API asset URL → JSON; browser URL → plaintext. Zkus text download.
+            tmp = Path(tempfile.mkdtemp(prefix="monitor-sha-")) / "SHA256SUMS"
+            try:
+                _download(sha_url, tmp, token=token)
+                text = tmp.read_text(encoding="utf-8", errors="replace")
+                # Když GH API vrátilo JSON asset metadata, vytáhni browser URL.
+                if text.lstrip().startswith("{"):
+                    meta = json.loads(text)
+                    browser = str(meta.get("browser_download_url") or "")
+                    if browser:
+                        _download(browser, tmp, token=token)
+                        text = tmp.read_text(encoding="utf-8", errors="replace")
+                sha_map = parse_sha256sums(text)
+            finally:
+                shutil.rmtree(tmp.parent, ignore_errors=True)
+        except Exception as error:
+            raise RuntimeError(
+                f"SHA256SUMS z release nejde stáhnout/parsovat: {error}"
+            ) from error
+    expected = sha_map.get(name) or sha_map.get(Path(name).name)
     return {
         "tag": tag,
         "version": tag[1:] if tag.lower().startswith("v") else tag,
         "zip_name": name,
         "zip_url": zip_url,
         "notes": str(data.get("body") or "")[:500],
+        "sha256": expected or "",
+        "sha256_map": sha_map,
     }
 
 
@@ -565,30 +712,52 @@ def _asset_is_dmg(url: str, name: str = "") -> bool:
 
 
 def _extract_zip(zip_path: Path, dest: Path) -> None:
-    """Rozbal zip. Na macOS přes ditto — zachová symlinky ve Frameworks."""
+    """Rozbal zip bezpečně (zip-slip check). Na macOS preferuj ditto + ověření cest."""
     dest.mkdir(parents=True, exist_ok=True)
-    if sys.platform == "darwin" and shutil.which("ditto"):
+    # Nejdřív validuj členy ZIP (i když ditto rozbalí samo).
+    try:
+        _safe_extract_zip(zip_path, dest)
+        return
+    except RuntimeError:
+        raise
+    except Exception as zip_err:
+        # Fallback ditto jen na macOS, po re-validaci členů.
+        if sys.platform != "darwin" or not shutil.which("ditto"):
+            raise RuntimeError(
+                f"Stažený soubor nejde rozbalit jako zip: {zip_err}"
+            ) from zip_err
+        # Vyčisti částečný výsledek a zkus ditto (symlinky ve Frameworks).
+        for child in dest.iterdir():
+            if child.is_dir():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                try:
+                    child.unlink()
+                except OSError:
+                    pass
+        # Před ditto znovu projdi členy zipfile (bez zápisu).
+        import zipfile
+
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for info in zf.infolist():
+                name = info.filename.replace("\\", "/")
+                if (
+                    not name
+                    or name.startswith("/")
+                    or ".." in Path(name).parts
+                ):
+                    raise RuntimeError(f"ZIP obsahuje nebezpečnou cestu: {info.filename!r}")
         result = subprocess.run(
             ["ditto", "-x", "-k", str(zip_path), str(dest)],
             capture_output=True,
             text=True,
         )
-        if result.returncode == 0:
-            return
-        # Fallback níž; ditto chybu zalogujeme do RuntimeError při totálním failu.
-        ditto_err = (result.stderr or result.stdout or "").strip()
-    else:
-        ditto_err = ""
-    try:
-        shutil.unpack_archive(str(zip_path), str(dest))
-    except shutil.ReadError as error:
-        detail = f"{error}"
-        if ditto_err:
-            detail = f"{detail}; ditto: {ditto_err}"
-        raise RuntimeError(
-            "Stažený soubor nejde rozbalit jako zip "
-            f"(možná DMG pojmenovaný jako zip): {detail}"
-        ) from error
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip() or str(zip_err)
+            raise RuntimeError(
+                "Stažený soubor nejde rozbalit jako zip "
+                f"(možná DMG pojmenovaný jako zip): {detail}"
+            ) from zip_err
 
 
 def _spawn_mac_dmg_updater(dmg_path: Path, target: Path, work: Path) -> None:
@@ -673,12 +842,26 @@ def apply_update(
     token: str = "",
     on_status: StatusCb | None = None,
     asset_name: str = "",
+    expected_sha256: str = "",
 ) -> None:
-    """Stáhni zip/DMG a spusť výměnu (přežije kill app)."""
+    """Stáhni zip/DMG, ověř SHA-256 (povinné) a spusť výměnu (přežije kill app)."""
     if sys.platform not in ("win32", "darwin"):
         raise RuntimeError("Self-update: Windows a macOS.")
 
     token = resolve_token(token)
+    assert_allowed_download_url(zip_url)
+    expected = str(expected_sha256 or "").strip().lower()
+    allow_unsigned = str(os.environ.get("MONITOR_UPDATE_ALLOW_UNSIGNED") or "").strip() in (
+        "1",
+        "true",
+        "yes",
+    )
+    if not expected and not allow_unsigned:
+        raise RuntimeError(
+            "Release nemá SHA256SUMS pro tento asset — update odmítnut. "
+            "Nahraj SHA256SUMS k release, nebo pro vývoj nastav "
+            "MONITOR_UPDATE_ALLOW_UNSIGNED=1."
+        )
     target = install_dir()
     work = Path(tempfile.mkdtemp(prefix="monitor-update-"))
     is_dmg = sys.platform == "darwin" and _asset_is_dmg(zip_url, asset_name)
@@ -698,6 +881,23 @@ def apply_update(
             "Stažený soubor není update (HTML/JSON). Zkontroluj GitHub token."
         )
 
+    if expected:
+        if on_status:
+            on_status("Ověřuji SHA-256…")
+        got = sha256_file(download_path)
+        if got != expected:
+            try:
+                download_path.unlink(missing_ok=True)
+            except TypeError:
+                try:
+                    download_path.unlink()
+                except OSError:
+                    pass
+            raise RuntimeError(
+                f"SHA-256 nesedí (očekáváno {expected[:12]}…, máme {got[:12]}…). "
+                "Update zrušen."
+            )
+
     if is_dmg:
         # UDIF / kolyha magic — DMG často začíná koly / %… / zlib
         if on_status:
@@ -713,6 +913,25 @@ def apply_update(
     payload = find_update_payload(extract)
     if payload is None:
         raise RuntimeError("V zipu chybí Monitor (exe / .app / main.py).")
+
+    # macOS: ověř notarizaci / Gatekeeper u .app, pokud je k dispozici spctl.
+    if sys.platform == "darwin":
+        app = payload / "Monitor.app"
+        if not app.is_dir() and payload.name.endswith(".app"):
+            app = payload
+        if app.is_dir() and shutil.which("spctl"):
+            check = subprocess.run(
+                ["spctl", "--assess", "--type", "execute", "-vv", str(app)],
+                capture_output=True,
+                text=True,
+            )
+            # V unsigned/dev buildu spctl selže — povol jen s ALLOW_UNSIGNED.
+            if check.returncode != 0 and not allow_unsigned:
+                detail = (check.stderr or check.stdout or "").strip()[:300]
+                raise RuntimeError(
+                    "Gatekeeper/spctl odmítl Monitor.app po update. "
+                    f"{detail}"
+                )
 
     if on_status:
         on_status("Spouštím výměnu souborů…")
@@ -835,6 +1054,10 @@ def run_check(
             return {"ok": True, "state": "throttled", "message": "Kontrola byla právě teď."}
         _last_check = now
         token = resolve_token(token)
+        try:
+            repo = assert_allowed_repo(repo)
+        except RuntimeError as error:
+            return {"ok": False, "state": "error", "message": str(error)}
         if on_status:
             on_status("Kontroluji GitHub Releases…")
         try:
@@ -857,6 +1080,7 @@ def run_check(
                 token=token,
                 on_status=on_status,
                 asset_name=str(latest.get("zip_name") or ""),
+                expected_sha256=str(latest.get("sha256") or ""),
             )
         except Exception as error:
             return {"ok": False, "state": "error", "message": str(error), "remote": remote}

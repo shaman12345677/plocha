@@ -28,3 +28,11 @@ update_token.txt
 settings.json
 chyba*.txt
 .venv.nosync
+# Secrets / credentials
+*.secret
+secrets/
+AuthKey_*.p8
+.id_ed25519*
+**/update_token.txt
+**/.monitor_gh_token
+
