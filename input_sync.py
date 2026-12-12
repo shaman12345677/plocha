@@ -1,13 +1,18 @@
-"""Sdílení aktivního vstupu monitoru + RustDesk credentials po LAN.
+"""Sdílení aktivního vstupu monitoru + RustDesk server údajů po LAN.
 
 DDC přes neaktivní kabel často hlásí špatný „current“ — proto po přepnutí
-pošleme stav UDP broadcastem, ať všechny Vibe instance ukazují totéž.
+pošleme stav UDP broadcastem, ať všechny Monitor instance ukazují totéž.
 
-Stejným kanálem se šíří vibe_rd (RD ID + heslo) pro automatické PIP.
+Citlivé údaje (heslo) se po síti neposílají. Zprávy se podepisují HMAC-SHA256
+sdíleným tajemstvím (typicky společné RD heslo). Bez tajemství se roster/RD
+ignorují; input_active funguje jen lokálně důvěryhodně se signature, pokud
+je tajemství nastavené.
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import socket
 import threading
@@ -15,9 +20,38 @@ import time
 from typing import Callable
 
 SYNC_PORT = 50008
+_SYNC_SALT = b"monitor-lan-sync-v1"
 
 ActiveCallback = Callable[[str, int], None]
 RdCallback = Callable[[dict], None]
+
+
+def _signing_key(secret: str) -> bytes:
+    return hashlib.pbkdf2_hmac(
+        "sha256",
+        str(secret or "").encode("utf-8"),
+        _SYNC_SALT,
+        80_000,
+        dklen=32,
+    )
+
+
+def sign_payload(payload: dict, secret: str) -> str:
+    """HMAC nad kanonickým JSON bez pole sig."""
+    body = {k: v for k, v in payload.items() if k != "sig"}
+    raw = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hmac.new(_signing_key(secret), raw.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def verify_payload(payload: dict, secret: str) -> bool:
+    secret = str(secret or "").strip()
+    if not secret:
+        return False
+    got = str(payload.get("sig") or "").strip().lower()
+    if len(got) != 64:
+        return False
+    expect = sign_payload(payload, secret)
+    return hmac.compare_digest(got, expect)
 
 
 class InputSync:
@@ -33,6 +67,11 @@ class InputSync:
         self._stop = threading.Event()
         self._last: dict[str, tuple[int, float]] = {}
         self._last_rd: dict[str, dict] = {}
+        self._secret = ""
+
+    def set_secret(self, secret: str) -> None:
+        """Sdílené tajemství pro HMAC (obvykle rustdesk_host_password)."""
+        self._secret = str(secret or "").strip()
 
     def start(self):
         if self._thread is not None:
@@ -63,7 +102,12 @@ class InputSync:
             self._sock = None
 
     def _broadcast(self, payload: dict) -> None:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = dict(payload)
+        if self._secret:
+            body["sig"] = sign_payload(body, self._secret)
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        if len(data) > 4000:
+            return
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -78,6 +122,9 @@ class InputSync:
     def publish(self, monitor_token: str, code: int):
         token = str(monitor_token or "").strip().lower()
         if not token:
+            return
+        # Bez tajemství neposílej — jinak by kdokoli na LAN mohl podvrhnout DDC stav.
+        if not self._secret:
             return
         code = int(code)
         self._last[token] = (code, time.monotonic())
@@ -94,16 +141,16 @@ class InputSync:
         rustdesk_password: str = "",
         this_pc: int | None = None,
     ) -> None:
-        """Pošli lokální RD credentials ostatním Vibe na LAN."""
+        """Oznámení RD ID po LAN — heslo se záměrně neposílá."""
+        del rustdesk_password  # API kompatibilita; nikdy na drát
         rd_id = str(rustdesk_id or "").strip()
-        if not rd_id:
+        if not rd_id or not self._secret:
             return
         payload = {
             "type": "vibe_rd",
             "name": str(name or "").strip()[:40],
             "host": str(host or "").strip()[:80],
             "rustdesk_id": rd_id[:64],
-            "rustdesk_password": str(rustdesk_password or "")[:128],
             "ts": time.time(),
         }
         if this_pc is not None:
@@ -113,13 +160,14 @@ class InputSync:
         self._broadcast(payload)
 
     def publish_roster(self, payload: dict) -> None:
-        """Pošli celý seznam PC (+ Synology server) — ostatní přepíšou své sloty.
-
-        Broadcast vždy (později startující peer); dedup je na straně příjemce.
-        """
-        if not isinstance(payload, dict):
+        """Pošli Synology server údaje (bez hesla). Vyžaduje nastavené tajemství."""
+        if not isinstance(payload, dict) or not self._secret:
             return
         body = dict(payload)
+        body.pop("rustdesk_host_password", None)
+        body.pop("rustdesk_password", None)
+        # Klíč je citlivý — neposílat v plaintextu; každý PC ho má z přípravy.
+        body.pop("rustdesk_key", None)
         body["type"] = "vibe_roster"
         body["ts"] = time.time()
         self._broadcast(body)
@@ -151,6 +199,8 @@ class InputSync:
                 continue
             if not isinstance(message, dict):
                 continue
+            if not verify_payload(message, self._secret):
+                continue
             kind = str(message.get("type") or "")
             if kind == "input_active":
                 token = str(message.get("monitor") or "").strip().lower()
@@ -174,10 +224,12 @@ class InputSync:
                 rd_id = str(message.get("rustdesk_id") or "").strip()
                 if not rd_id:
                     continue
+                # Heslo z drátu nikdy neber.
+                message = dict(message)
+                message.pop("rustdesk_password", None)
                 fingerprint = (
                     rd_id,
                     str(message.get("host") or "").strip(),
-                    str(message.get("rustdesk_password") or "").strip(),
                     str(message.get("name") or "").strip(),
                     message.get("this_pc"),
                 )
@@ -187,7 +239,6 @@ class InputSync:
                     prev_fp = (
                         rd_id,
                         str(prev.get("host") or "").strip(),
-                        str(prev.get("rustdesk_password") or "").strip(),
                         str(prev.get("name") or "").strip(),
                         prev.get("this_pc"),
                     )
@@ -200,8 +251,12 @@ class InputSync:
                     except Exception:
                         pass
             elif kind == "vibe_roster":
+                message = dict(message)
+                message.pop("rustdesk_host_password", None)
+                message.pop("rustdesk_password", None)
+                message.pop("rustdesk_key", None)
                 fingerprint = json.dumps(
-                    {k: v for k, v in message.items() if k != "ts"},
+                    {k: v for k, v in message.items() if k not in ("ts", "sig")},
                     ensure_ascii=False,
                     sort_keys=True,
                 )

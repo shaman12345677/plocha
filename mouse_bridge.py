@@ -32,10 +32,27 @@ SCREEN_WIDTH = 3440   # Např. pro váš ultrawide AOC monitor
 SCREEN_HEIGHT = 1440
 
 def send_edge_crossing_signal(direction):
-    """Odešle síťový signál o tom, že kurzor opustil obrazovku"""
+    """Odešle síťový signál o tom, že kurzor opustil obrazovku.
+
+    S MONITOR_EDGE_SECRET posílá HMAC (EDGE_CROSS:DIR:mac16) — receiver jinak paket odmítne.
+    """
+    import hashlib
+    import hmac as _hmac
+
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    message = f"EDGE_CROSS:{direction}".encode('utf-8')
+    secret = os.environ.get("MONITOR_EDGE_SECRET", "").strip()
+    if secret:
+        key = hashlib.sha256(b"monitor-edge-v1:" + secret.encode("utf-8")).digest()
+        mac = _hmac.new(
+            key, f"EDGE_CROSS:{direction}".encode("utf-8"), hashlib.sha256
+        ).hexdigest()[:16]
+        message = f"EDGE_CROSS:{direction}:{mac}".encode("utf-8")
+    else:
+        message = f"EDGE_CROSS:{direction}".encode("utf-8")
     try:
+        if not TARGET_IP:
+            print("Chybí TARGET_IP / MONITOR_TARGET_IP — signál neodeslán.")
+            return
         sock.sendto(message, (TARGET_IP, TARGET_PORT))
         print(f"[{direction}] Kurzor opustil obrazovku, odeslán signál na {TARGET_IP}")
     except Exception as e:

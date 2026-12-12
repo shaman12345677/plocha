@@ -32,14 +32,17 @@ Podrobnosti: [`RUSTDESK.txt`](RUSTDESK.txt)
 
 ### Build + notarizace (Mac)
 
-Podepisování bere credentials z `/Users/samekt/Documents/programovani/Podpis` (Developer ID + App Store Connect API klíč):
+Podepisování: nastav cestu k Developer ID / App Store Connect API klíči
+(`.p8`) přes `.env.build` (viz [`.env.build.example`](.env.build.example)),
+nebo lokální složku `Podpis` vedle projektu — **do gitu nepatří**.
 
 ```bash
 ./build_mac.sh
 ```
 
 Vznikne `Monitor.app` (v `/tmp/...`) + `dist-mac/Monitor-*-macos-arm64.dmg` připravený na GitHub Release.  
-Volitelně zkopíruj [`.env.build.example`](.env.build.example) → `.env.build`. Entitlements: [`packaging/entitlements.mac.plist`](packaging/entitlements.mac.plist).
+Entitlements: [`packaging/entitlements.mac.plist`](packaging/entitlements.mac.plist).  
+Výchozí RD heslo, Key, servery ani IP/ID ve zdroji nejsou — každý si je vyplní v Nastavení.
 
 ## Nastavení
 

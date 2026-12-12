@@ -24,6 +24,14 @@ from pathlib import Path
 
 GITHUB_API = "https://api.github.com/repos/rustdesk/rustdesk/releases/latest"
 USER_AGENT = "Monitor-RustDesk-Setup/1.0"
+ALLOWED_DOWNLOAD_HOSTS = frozenset(
+    {
+        "api.github.com",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    }
+)
 
 
 def find_rustdesk() -> Path | None:
@@ -110,18 +118,67 @@ def local_ipv4() -> str:
     return ""
 
 
+def _assert_https_allowed(url: str) -> str:
+    from urllib.parse import urlparse
+
+    text = str(url or "").strip()
+    parsed = urlparse(text)
+    if parsed.scheme != "https":
+        raise RuntimeError(f"RustDesk URL musí být HTTPS: {text[:120]}")
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_DOWNLOAD_HOSTS:
+        raise RuntimeError(f"RustDesk hostitel není povolen: {host or '?'}")
+    return text
+
+
 def _http_json(url: str) -> dict:
+    _assert_https_allowed(url)
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=45) as resp:
+        final = resp.geturl() if hasattr(resp, "geturl") else url
+        _assert_https_allowed(final)
         return json.loads(resp.read().decode("utf-8"))
 
 
 def _download(url: str, dest: Path) -> Path:
+    _assert_https_allowed(url)
     dest.parent.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=180) as resp, dest.open("wb") as out:
+        final = resp.geturl() if hasattr(resp, "geturl") else url
+        _assert_https_allowed(final)
         shutil.copyfileobj(resp, out)
     return dest
+
+
+def _sha256_file(path: Path) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _parse_release_checksums(body: str, asset_name: str) -> str:
+    """Zkus vytáhnout SHA256 pro asset z release body (běžný formát RustDesku)."""
+    text = str(body or "")
+    name = Path(asset_name).name
+    if not text or not name:
+        return ""
+    # řádky typu: SHA256(name)=deadbeef... nebo "deadbeef  name"
+    for line in text.splitlines():
+        line = line.strip()
+        if name not in line:
+            continue
+        hexes = re.findall(r"\b[0-9a-fA-F]{64}\b", line)
+        if hexes:
+            return hexes[0].lower()
+    return ""
 
 
 def _pick_asset(assets: list[dict]) -> tuple[str, str]:
@@ -150,7 +207,7 @@ def _pick_asset(assets: list[dict]) -> tuple[str, str]:
 
 
 def download_installer() -> Path:
-    """Stáhni oficiální RD instalátor do cache (nebo vrať existující)."""
+    """Stáhni oficiální RD instalátor do cache (HTTPS allowlist + SHA256 když je v release)."""
     try:
         data = _http_json(GITHUB_API)
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
@@ -159,14 +216,49 @@ def download_installer() -> Path:
     if not isinstance(assets, list):
         raise RuntimeError("Neplatná odpověď GitHub releases.")
     name, url = _pick_asset(assets)
+    _assert_https_allowed(url)
+    expected = _parse_release_checksums(str(data.get("body") or ""), name)
     dest = cache_dir() / name
-    # Znovu stáhni, pokud je soubor podezřele malý / chybí.
+    meta = cache_dir() / f"{name}.sha256"
+    # Cache hit jen když soubor velký a (pokud známe hash) sedí.
     if dest.is_file() and dest.stat().st_size > 1_000_000:
-        return dest
+        if expected:
+            try:
+                if _sha256_file(dest) == expected:
+                    return dest
+            except OSError:
+                pass
+            try:
+                dest.unlink()
+            except OSError:
+                pass
+        else:
+            return dest
     try:
-        return _download(url, dest)
+        _download(url, dest)
     except (urllib.error.URLError, TimeoutError, OSError) as error:
         raise RuntimeError(f"Stahování RustDesku selhalo: {error}") from error
+    if dest.stat().st_size < 1_000_000:
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+        raise RuntimeError("Stažený RustDesk instalátor je podezřele malý.")
+    if expected:
+        got = _sha256_file(dest)
+        if got != expected:
+            try:
+                dest.unlink()
+            except OSError:
+                pass
+            raise RuntimeError(
+                f"SHA-256 RustDesk instalátoru nesedí (očekáváno {expected[:12]}…)."
+            )
+        try:
+            meta.write_text(expected + "\n", encoding="utf-8")
+        except OSError:
+            pass
+    return dest
 
 
 def _win_hidden_kwargs() -> dict:
