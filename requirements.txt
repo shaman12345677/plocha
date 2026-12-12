@@ -1,6 +1,6 @@
 PyQt6>=6.6
 aiortc>=1.9
-av>=12
+av>=19.0.2
 aiohttp>=3.13.0
 mss>=9.0
 numpy>=1.26
