@@ -264,7 +264,7 @@ from PyQt6.QtWidgets import (
 )
 
 APP_NAME = "Monitor"
-APP_VERSION = "1.0.15"
+APP_VERSION = "1.0.16"
 
 STREAM_SIZE = QSize(720, 405)
 STREAM_EDGE = 6
@@ -392,34 +392,39 @@ DEFAULT_SETTINGS = {
 
 
 def _canonical_pc_name(index: int, current: str = "") -> str:
+    """Výchozí PC1/PC2/PC3; zachovej uživatelský název ze settings."""
+    text = str(current or "").strip()
+    if text:
+        return text[:40]
     if 0 <= index < len(CANONICAL_PC_NAMES):
         return CANONICAL_PC_NAMES[index]
-    text = str(current or "").strip()
-    return text[:40] if text else f"PC{index + 1}"
+    return f"PC{index + 1}"
 
 
 def _normalize_device_slots(devices: list | None, pcs: list | None = None) -> tuple[list, list]:
-    """Vždy 3 sloty v pořadí PC1, PC2, PC3."""
+    """Vždy 3 sloty (pořadí indexů); názvy z settings, jinak PC1–PC3."""
     src_devices = list(devices) if isinstance(devices, list) else []
     src_pcs = list(pcs) if isinstance(pcs, list) else []
     out_devices: list = []
     out_pcs: list = []
     for index in range(3):
-        name = _canonical_pc_name(index)
         device = (
             dict(src_devices[index])
             if index < len(src_devices) and isinstance(src_devices[index], dict)
-            else {"name": name, "host": "", "online": True}
+            else {"name": "", "host": "", "online": True}
+        )
+        pc = (
+            dict(src_pcs[index])
+            if index < len(src_pcs) and isinstance(src_pcs[index], dict)
+            else {"name": "", "input": None}
+        )
+        name = _canonical_pc_name(
+            index, str(device.get("name") or pc.get("name") or "")
         )
         device["name"] = name
         device.setdefault("host", "")
         device.setdefault("online", True)
         out_devices.append(device)
-        pc = (
-            dict(src_pcs[index])
-            if index < len(src_pcs) and isinstance(src_pcs[index], dict)
-            else {"name": name, "input": None}
-        )
         pc["name"] = name
         if "input" not in pc:
             pc["input"] = None
@@ -442,7 +447,7 @@ def load_settings() -> dict:
         this_pc = int(data.get("this_pc") or 0)
     except (TypeError, ValueError):
         this_pc = 0
-    # Nejdřív načti pcs (vstupy), pak vynucené kanonické názvy/pořadí.
+    # Nejdřív načti pcs (vstupy), pak sjednoť 3 sloty (názvy z settings).
     loaded_pcs = _load_pcs(data.get("pcs"), raw_devices)
     devices, pcs = _normalize_device_slots(raw_devices, loaded_pcs)
     # Doplň prázdné host/ID/heslo z továrních hodnot (obrázek / LAN).
@@ -2622,14 +2627,14 @@ class SettingsWindow(QWidget):
                 layout.addWidget(self._third)
             name = self._field()
             name.setText(_canonical_pc_name(index))
-            name.setReadOnly(True)
+            name.setPlaceholderText(_canonical_pc_name(index))
             box = self._combo()
             box.currentIndexChanged.connect(lambda _i, slot=index: self._claim_input(slot))
             self._name_fields.append(name)
             self._input_boxes.append(box)
-            layout.addWidget(self._form_row(f"Název ({_canonical_pc_name(index)})", name))
+            layout.addWidget(self._form_row(f"Název (slot {index + 1})", name))
             layout.addWidget(
-                self._form_row(f"{_canonical_pc_name(index)} na vstupu monitoru", box)
+                self._form_row(f"Slot {index + 1} na vstupu monitoru", box)
             )
         layout.addStretch(1)
         return page
@@ -2667,7 +2672,7 @@ class SettingsWindow(QWidget):
         )
         layout.addWidget(self._update_enabled)
         self._update_token = self._field()
-        self._update_token.setPlaceholderText("GH token (privátní repo) · classic/PAT read:packages,repo")
+        self._update_token.setPlaceholderText("volitelné · jen privátní repo (PAT)")
         self._update_token.setEchoMode(QLineEdit.EchoMode.Password)
         layout.addWidget(self._form_row("GitHub token", self._update_token))
         self._update_btn = QPushButton("Zkontrolovat teď")
@@ -3217,9 +3222,20 @@ class SettingsWindow(QWidget):
             current = self._owner.settings.get("this_pc", 0)
         self._this_pc.blockSignals(True)
         self._this_pc.clear()
+        devices = self._owner.settings.get("devices") or []
+        pcs = self._owner.settings.get("pcs") or []
         for index in range(3):
-            name = _canonical_pc_name(index)
+            saved = ""
             if index < len(self._name_fields):
+                typed = self._name_fields[index].text().strip()
+                if typed:
+                    saved = typed
+            if not saved and index < len(pcs) and isinstance(pcs[index], dict):
+                saved = str(pcs[index].get("name") or "")
+            if not saved and index < len(devices) and isinstance(devices[index], dict):
+                saved = str(devices[index].get("name") or "")
+            name = _canonical_pc_name(index, saved)
+            if index < len(self._name_fields) and not self._name_fields[index].text().strip():
                 self._name_fields[index].setText(name)
             self._this_pc.addItem(f"{name} · slot {index + 1}", index)
         found = self._this_pc.findData(current)
@@ -3233,10 +3249,8 @@ class SettingsWindow(QWidget):
         self._fill_this_pc()
 
     def _set_pc_enabled(self, index: int, enabled: bool):
-        # Názvy jsou pevné (PC1 / PC2 / PC3) — vždy viditelné.
         if index < len(self._name_fields):
-            self._name_fields[index].setText(_canonical_pc_name(index))
-            self._name_fields[index].setEnabled(True)
+            self._name_fields[index].setEnabled(enabled)
         self._input_boxes[index].setEnabled(enabled)
         if index < len(self._host_fields):
             self._host_fields[index].setEnabled(enabled)
@@ -3361,7 +3375,10 @@ class SettingsWindow(QWidget):
         settings = self._owner.settings
         pcs = []
         for index in range(3):
-            name = _canonical_pc_name(index)
+            typed = ""
+            if index < len(self._name_fields):
+                typed = self._name_fields[index].text().strip()
+            name = _canonical_pc_name(index, typed)
             code = self._input_boxes[index].currentData()
             pcs.append(
                 {
@@ -3436,7 +3453,7 @@ class SettingsWindow(QWidget):
             if not rd_pw and host_pw:
                 rd_pw = host_pw
             entry = {
-                "name": _canonical_pc_name(index),
+                "name": str(pc.get("name") or _canonical_pc_name(index)),
                 "host": host,
                 "rustdesk_id": rd_id,
                 "rustdesk_password": rd_pw,
@@ -4297,7 +4314,9 @@ class VibeWindow(QWidget):
             devices[this_pc]["rustdesk_id"] = rd_id
             devices[this_pc]["rustdesk_password"] = password
             devices[this_pc]["stream"] = "rustdesk"
-            devices[this_pc]["name"] = _canonical_pc_name(this_pc)
+            devices[this_pc]["name"] = _canonical_pc_name(
+                this_pc, str(devices[this_pc].get("name") or "")
+            )
         save_settings(self.settings)
         self.announce_rustdesk()
         self.rebuild_devices()

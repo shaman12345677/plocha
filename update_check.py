@@ -164,8 +164,9 @@ def _token_file_candidates() -> list[Path]:
 def resolve_token(explicit: str | None = None) -> str:
     """Token pro privátní GH.
 
-    Pořadí: explicit → MONITOR_GH_TOKEN → update_token.txt → GH_TOKEN/GITHUB_TOKEN.
-    (Cursor často nastaví neplatný GITHUB_TOKEN do env — soubor má přednost.)
+    Pořadí: explicit (Nastavení) → MONITOR_GH_TOKEN → update_token.txt.
+    GH_TOKEN / GITHUB_TOKEN z ambientního env ignorujeme — Cursor/CI často
+    nastaví neplatný token a veřejný release pak padá na 401.
     """
     for value in (explicit, os.environ.get("MONITOR_GH_TOKEN")):
         text = str(value or "").strip()
@@ -179,10 +180,6 @@ def resolve_token(explicit: str | None = None) -> str:
                     return text
         except OSError:
             continue
-    for key in ("GH_TOKEN", "GITHUB_TOKEN"):
-        text = str(os.environ.get(key) or "").strip()
-        if text:
-            return text
     return str(DEFAULT_GH_TOKEN or "").strip()
 
 
@@ -390,17 +387,35 @@ def check_latest(repo: str = DEFAULT_REPO, token: str = "") -> dict:
     try:
         data = _http_json(url, token=token)
     except urllib.error.HTTPError as error:
-        if error.code in (401, 403):
+        # Neplatný token u veřejného repa → zkus anonymně (bez Authorization).
+        if error.code in (401, 403) and token:
+            try:
+                data = _http_json(url, token="")
+                token = ""
+            except urllib.error.HTTPError as retry_error:
+                if retry_error.code in (401, 403):
+                    raise RuntimeError(
+                        "GitHub auth selhala (401/403). Pro privátní repo doplň token "
+                        "(update_token.txt / Nastavení / MONITOR_GH_TOKEN)."
+                    ) from retry_error
+                if retry_error.code == 404:
+                    raise RuntimeError(
+                        "Žádný GitHub Release (nebo špatné repo). "
+                        "Vytvoř tag v* s assetem *-win-x64.zip / *-macos-arm64.zip."
+                    ) from retry_error
+                raise
+        elif error.code in (401, 403):
             raise RuntimeError(
-                "GitHub auth selhala (401/403). Zkontroluj token "
+                "GitHub auth selhala (401/403). Pro privátní repo doplň token "
                 "(update_token.txt / Nastavení / MONITOR_GH_TOKEN)."
             ) from error
-        if error.code == 404:
+        elif error.code == 404:
             raise RuntimeError(
                 "Žádný GitHub Release (nebo špatné repo). "
                 "Vytvoř tag v* s assetem *-win-x64.zip / *-macos-arm64.zip."
             ) from error
-        raise
+        else:
+            raise
     tag = str(data.get("tag_name") or "")
     assets = data.get("assets") or []
     picked = _pick_zip_asset(assets)
