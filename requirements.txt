@@ -5,4 +5,4 @@ aiohttp>=3.13.0
 mss>=9.0
 numpy>=1.26
 dxcam>=0.3.0; sys_platform == "win32"
-opencv-python-headless>=4.8.1.78; sys_platform == "win32"
+opencv-python-headless>=5.1.0.95; sys_platform == "win32"
