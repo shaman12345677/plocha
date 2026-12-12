@@ -123,16 +123,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -e
-          FILES=$(find dist -type f -name '*.zip')
+          FILES=$(find dist -type f \( -name '*.zip' -o -name '*.dmg' \))
           if [ -z "$FILES" ]; then
-            echo "Žádný zip artifact" >&2
+            echo "Žádný zip/dmg artifact" >&2
             exit 1
           fi
           echo "Assets:" $FILES
+          : > dist/SHA256SUMS
+          find dist -type f \( -name '*.zip' -o -name '*.dmg' \) | sort | while read -r f; do
+            # sha256sum vypíše "HASH  filename" — ber jen basename kvůli klientskému parseru
+            hash=$(sha256sum "$f" | awk '{print $1}')
+            echo "$hash  $(basename "$f")" >> dist/SHA256SUMS
+          done
+          echo "SHA256SUMS:"
+          cat dist/SHA256SUMS
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" $FILES --clobber
+            gh release upload "$GITHUB_REF_NAME" $FILES dist/SHA256SUMS --clobber
           else
-            gh release create "$GITHUB_REF_NAME" $FILES \
+            gh release create "$GITHUB_REF_NAME" $FILES dist/SHA256SUMS \
               --title "Monitor $GITHUB_REF_NAME" \
               --generate-notes
           fi
