@@ -38,7 +38,7 @@ jobs:
           Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
           echo "WIN_ZIP=$zip" >> $env:GITHUB_ENV
       - name: Upload win artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: win-zip
           path: ${{ env.WIN_ZIP }}
@@ -102,7 +102,7 @@ jobs:
           echo "MAC_ZIP=$ZIP" >> "$GITHUB_ENV"
           ls -lh "$ZIP"
       - name: Upload mac artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mac-zip
           path: ${{ env.MAC_ZIP }}
