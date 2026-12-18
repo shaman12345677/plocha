@@ -264,7 +264,7 @@ from PyQt6.QtWidgets import (
 )
 
 APP_NAME = "Monitor"
-APP_VERSION = "1.0.16"
+APP_VERSION = "1.0.17"
 
 STREAM_SIZE = QSize(720, 405)
 STREAM_EDGE = 6
